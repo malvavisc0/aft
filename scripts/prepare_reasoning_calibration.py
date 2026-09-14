@@ -1,22 +1,34 @@
 #!/usr/bin/env python
-"""Build the reasoning+code GPTQ calibration set for Qwen3.8-9B.
+"""Build GPTQ calibration sets for hybrid qwen3_5 models.
 
-Mixes three public NVIDIA sources into a 256-row JSONL of ``{"messages":
-[...]}`` rows, matching the serving distribution of a math/code CoT
-distillation:
+Mixes public NVIDIA sources into a JSONL of ``{"messages": [...]}``
+rows, matching the serving distribution of the target model.
+
+Two mixes:
+
+``reasoning`` (256 rows) — math/code CoT distillation (Qwen3.8-9B):
 
     math     nvidia/OpenMathReasoning  (split ``cot``)            96 rows
     code     nvidia/OpenCodeReasoning  (config ``split_0``)       96 rows
-    agentic  nvidia/Nemotron-Agentic-v1 (``interactive_agent``)   64 rows
+    agentic  nvidia/Nemotron-Agentic-v1 (``interactive_agent``)  64 rows
+
+``coder`` (256 rows) — code reasoning + agentic tool-use (OxCoder-9B):
+
+    code     nvidia/OpenCodeReasoning  (config ``split_0``)      128 rows
+    agentic  nvidia/Nemotron-Agentic-v1 (``interactive_agent``) 128 rows
 
 Math/code rows become two-turn conversations (user problem, assistant
-``<think>`` trace). Agentic rows pass through unchanged. Rows are
-exact-hash deduped across the combined set; each source must reach 80% of
-its quota or the script fails.
+``ático`` trace). Agentic rows pass through unchanged. Rows are
+exact-hash deduped across the combined set; each source must reach 80%
+of its quota or the script fails.
 
 Usage:
     uv run python scripts/prepare_reasoning_calibration.py \
+        --mix reasoning \
         --output experiments/qwen3.8/calibration_reasoning_code.jsonl
+    uv run python scripts/prepare_reasoning_calibration.py \
+        --mix coder \
+        --output experiments/oxcoder-9b/calibration_coder_agentic.jsonl
 """
 
 from __future__ import annotations
@@ -31,7 +43,10 @@ from typing import Any
 
 SEED = 20260816
 
-QUOTAS = {"math": 96, "code": 96, "agentic": 64}
+MIXES = {
+    "reasoning": {"math": 96, "code": 96, "agentic": 64},
+    "coder": {"code": 128, "agentic": 128},
+}
 MIN_QUOTA_FRACTION = 0.8
 
 # Char caps keep 4096-token truncation loss minimal (~3 chars/token for
@@ -133,7 +148,13 @@ def _percentiles(values: Sequence[int]) -> str:
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Build the reasoning+code GPTQ calibration set."
+        description="Build a GPTQ calibration set (reasoning or coder mix)."
+    )
+    parser.add_argument(
+        "--mix",
+        choices=sorted(MIXES),
+        default="reasoning",
+        help="Source mix and per-source quotas.",
     )
     parser.add_argument("--output", required=True, help="Output JSONL path.")
     parser.add_argument("--seed", type=int, default=SEED)
@@ -143,6 +164,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     rng = random.Random(args.seed)
+    quotas = MIXES[args.mix]
 
     collectors = {
         "math": _collect_math,
@@ -151,8 +173,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     combined: list[dict[str, Any]] = []
     per_source: dict[str, list[dict[str, Any]]] = {}
-    for label, collect in collectors.items():
-        quota = QUOTAS[label]
+    for label in quotas:
+        collect = collectors[label]
+        quota = quotas[label]
         print(f"[{label}] collecting up to {quota} rows ...", flush=True)
         rows = collect(quota)
         if len(rows) < int(quota * MIN_QUOTA_FRACTION):
