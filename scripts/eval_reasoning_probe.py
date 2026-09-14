@@ -91,7 +91,7 @@ def _parse_block_body(body: str) -> list[dict[str, Any]] | None:
 SAMPLING = {
     "temperature": 0.6,
     "top_p": 0.95,
-    "max_tokens": 8192,
+    "max_tokens": 16384,
     "extra_body": {"top_k": 20},
 }
 
@@ -129,9 +129,14 @@ CODE_PROMPT = (
 
 
 def _extract_code(text: str) -> str | None:
-    """Return the last fenced python code block, if any."""
+    """Return the last fenced block defining the target function, if any.
+
+    The model may draft, revise, then show usage examples — the last
+    block containing ``def max_subarray_sum`` is authoritative.
+    """
     blocks = re.findall(r"```(?:python|py)?\n(.*?)```", text, re.DOTALL)
-    return blocks[-1].strip() if blocks else None
+    defs = [b for b in blocks if "def max_subarray_sum" in b]
+    return defs[-1].strip() if defs else None
 
 
 def _check_kadane(code: str | None) -> bool:
@@ -227,7 +232,7 @@ def _final_number(text: str) -> str | None:
     return numbers[-1].replace(",", "") if numbers else None
 
 
-def run_probe(url: str, model: str, profile: str) -> list[dict[str, Any]]:
+def run_probe(url: str, served: str, model: str, profile: str) -> list[dict[str, Any]]:
     from openai import OpenAI
     from transformers import AutoTokenizer
 
@@ -237,7 +242,7 @@ def run_probe(url: str, model: str, profile: str) -> list[dict[str, Any]]:
 
     for i, prob in enumerate(MATH_PROBLEMS):
         text = _chat(
-            client, model, tokenizer, [{"role": "user", "content": prob["prompt"]}]
+            client, served, tokenizer, [{"role": "user", "content": prob["prompt"]}]
         )
         final = _final_number(text)
         ok = _has_think(text) and final is not None and prob["answer"] in final
@@ -258,7 +263,7 @@ def run_probe(url: str, model: str, profile: str) -> list[dict[str, Any]]:
         )
 
     strict_code = profile == "coder"
-    text = _chat(client, model, tokenizer, [{"role": "user", "content": CODE_PROMPT}])
+    text = _chat(client, served, tokenizer, [{"role": "user", "content": CODE_PROMPT}])
     has_code = "```" in text and "def max_subarray_sum" in text
     kadane = _check_kadane(_extract_code(text)) if strict_code else None
     ok = (kadane if strict_code else has_code) and _has_think(text)
@@ -276,7 +281,7 @@ def run_probe(url: str, model: str, profile: str) -> list[dict[str, Any]]:
     print(f"[code] think={_has_think(text)} code_block={has_code} -> {status}")
 
     text = _chat(
-        client, model, tokenizer, TOOL_PROMPT["messages"], tools=TOOL_PROMPT["tools"]
+        client, served, tokenizer, TOOL_PROMPT["messages"], tools=TOOL_PROMPT["tools"]
     )
     calls = parse_tool_calls(text)
     ok = bool(calls) and any(c.get("name") == "get_weather" for c in calls or [])
@@ -297,14 +302,24 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Probe profile: coder adds a strict Kadane's execution check.",
     )
     p.add_argument("--url", required=True, help="vLLM OpenAI base URL.")
-    p.add_argument("--model", required=True, help="Served model id/path.")
+    p.add_argument(
+        "--model",
+        required=True,
+        help="Served model id/path (also used to load the tokenizer).",
+    )
+    p.add_argument(
+        "--served-name",
+        help="Name the server registered (defaults to --model; vLLM rejects"
+        " the filesystem path if it served a different --served-model-name).",
+    )
     p.add_argument("--output", required=True, help="JSON output path.")
     return p.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
-    results = run_probe(args.url, args.model, args.profile)
+    served = args.served_name or args.model
+    results = run_probe(args.url, served, args.model, args.profile)
     passed = sum(1 for r in results if r["pass"])
     print(f"\n{passed}/{len(results)} probes passed")
     with open(args.output, "w") as fh:
