@@ -70,7 +70,10 @@ class QuantizeConfig:
     desc_act: bool = True
     format: str = "gptq"  # "gptq" | "w8a8" | "fp8"
     calibration_dataset: str = "fineweb-edu"
-    n_calibration_samples: int = 128
+    #: 512 samples (the llm-compressor recipe recommendation) give SmoothQuant
+    #: scales and GPTQ Hessians enough activation statistics for a
+    #: quality-first artifact; calibration time scales linearly with this.
+    n_calibration_samples: int = 512
     calibration_seq_len: int = 2048
     trust_remote_code: bool = False
     revision: str | None = None

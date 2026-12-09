@@ -20,6 +20,36 @@ class QuantSpec:
     vllm_arg: str
 
 
+def _warn_blackwell_int8() -> None:
+    """Warn when quantizing W8A8 on a GPU that cannot serve it in vLLM."""
+    # Blackwell (sm >= 100) can quantize but not serve INT8; skip the check
+    # on ROCm, where device capability reports gfx, not sm.
+    if not torch.cuda.is_available() or torch.version.hip is not None:
+        return
+    major, minor = torch.cuda.get_device_capability()
+    if major >= 10:
+        console.print(
+            f"[yellow]⚠ This GPU is sm_{major}{minor}; vLLM's INT8 kernels"
+            f" serve Ampere/Ada/Hopper (and AMD Instinct via AITER), not"
+            f" Blackwell. The artifact can be written here but cannot be"
+            f" served on this machine. Prefer FP8 on Blackwell.[/yellow]"
+        )
+
+
+def _warn_fp8_below_sm89() -> None:
+    """Warn when FP8 kernels are unavailable on this machine."""
+    if not torch.cuda.is_available():
+        return
+    major, minor = torch.cuda.get_device_capability()
+    if (major, minor) < (8, 9):
+        console.print(
+            f"[yellow]⚠ This GPU is sm_{major}{minor}; FP8 kernels need"
+            f" sm_89+. The artifact can be written here but cannot be"
+            f" benchmarked or validated on this machine. Prefer GPTQ Int4"
+            f" for a portable artifact.[/yellow]"
+        )
+
+
 def validate_quant_config(config: QuantizeConfig) -> QuantSpec:
     """Validate format-specific settings and return serving metadata.
 
@@ -39,18 +69,11 @@ def validate_quant_config(config: QuantizeConfig) -> QuantSpec:
                 f"SmoothQuant strength must be in [0, 1]; got"
                 f" {config.smoothing_strength}."
             )
+        _warn_blackwell_int8()
         return QuantSpec("W8A8 Int8 (SmoothQuant)", "compressed-tensors")
 
     if config.format == "fp8":
-        if torch.cuda.is_available():
-            major, minor = torch.cuda.get_device_capability()
-            if (major, minor) < (8, 9):
-                console.print(
-                    f"[yellow]⚠ This GPU is sm_{major}{minor}; FP8 kernels"
-                    f" need sm_89+. The artifact can be written here but"
-                    f" cannot be benchmarked or validated on this machine."
-                    f" Prefer GPTQ Int4 for a portable artifact.[/yellow]"
-                )
+        _warn_fp8_below_sm89()
         return QuantSpec("FP8", "fp8")
 
     if config.group_size not in _VALID_GROUP_SIZES:

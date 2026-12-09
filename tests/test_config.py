@@ -66,7 +66,7 @@ class TestQuantizeConfigDefaults:
         # is one-time but the artifact is permanent.
         assert cfg.desc_act is True
         assert cfg.calibration_dataset == "fineweb-edu"
-        assert cfg.n_calibration_samples == 128
+        assert cfg.n_calibration_samples == 512
         assert cfg.calibration_seq_len == 2048
         # Executing remote code must be opt-in, never the default.
         assert cfg.trust_remote_code is False

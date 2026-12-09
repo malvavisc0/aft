@@ -279,7 +279,7 @@ def run_cmd(
             help="int4 (GPTQ W4A16), int8/w8a8 (W8A8 INT8 SmoothQuant),"
             " gptq-int8 (legacy weight-only), or fp8.",
         ),
-    ] = "int4",
+    ] = "int8",
     gptq_group_size: Annotated[int, typer.Option(help="GPTQ group size.")] = 128,
     desc_act: Annotated[
         bool,
@@ -312,7 +312,7 @@ def run_cmd(
     ] = "fineweb-edu",
     calibration_samples: Annotated[
         int, typer.Option(help="Number of calibration samples.")
-    ] = 128,
+    ] = 512,
     calibration_seq_len: Annotated[
         int, typer.Option(help="Calibration sequence length.")
     ] = 2048,
@@ -395,7 +395,7 @@ def run_cmd(
     base_dir = output / run_name
     adapter_dir = base_dir / "adapter"
     merged_dir = base_dir / "merged"
-    gptq_dir = base_dir / q_dir_name
+    quantized_dir = base_dir / q_dir_name
 
     quant_cfg = QuantizeConfig(
         bits=q_bits,
@@ -413,13 +413,13 @@ def run_cmd(
         ignore_layers=require_csv(ignore_layers, option="--ignore-layers"),
     )
 
-    paths = _RunPaths(adapter=adapter_dir, merged=merged_dir, quantized=gptq_dir)
+    paths = _RunPaths(adapter=adapter_dir, merged=merged_dir, quantized=quantized_dir)
 
     if base_model_only:
         _run_base_model_only(
             _BaseOnlyPlan(
                 model=Path(model),
-                output=gptq_dir,
+                output=quantized_dir,
                 quant_cfg=quant_cfg,
                 label=q_label,
             )

@@ -26,7 +26,7 @@ def quantize_cmd(
             help="int4 (GPTQ W4A16), int8/w8a8 (W8A8 INT8 SmoothQuant),"
             " gptq-int8 (legacy weight-only), or fp8.",
         ),
-    ] = "int4",
+    ] = "int8",
     group_size: Annotated[int, typer.Option(help="GPTQ group size.")] = 128,
     desc_act: Annotated[
         bool,
@@ -59,7 +59,7 @@ def quantize_cmd(
     ] = "fineweb-edu",
     n_calibration_samples: Annotated[
         int, typer.Option(help="Number of calibration samples.")
-    ] = 128,
+    ] = 512,
     calibration_seq_len: Annotated[
         int, typer.Option(help="Calibration sequence length.")
     ] = 2048,
