@@ -104,9 +104,8 @@ probe, T=0, thinking off, streamed, 5×512 tokens):
 ## 6. Files
 
 - `scripts/prepare_reasoning_calibration.py` — `--mix coder` option
+  (regenerates the 256-row calibration set used on omnitron)
 - `scripts/eval_reasoning_probe.py` — `--profile coder` + probe fixes
 - `experiments/oxcoder-9b/chat_template.jinja` — froggeric v22.5
-- `experiments/oxcoder-9b/calibration_coder_agentic.jsonl` — 256 rows
-  (on omnitron)
 - `experiments/oxcoder-9b/eval_gptq_int4.json` — probe generations
 - Hub repo: `malvavisc0/OxCoder-9B-gptq-int4` (16 files, public)
