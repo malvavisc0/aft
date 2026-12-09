@@ -144,7 +144,7 @@ class TestChatTemplateOverride:
         ):
             from aft.quantize import load_model_for_quantization
 
-            load_model_for_quantization(tmp_path, config, is_fp8=False, hf_token=None)
+            load_model_for_quantization(tmp_path, config, hf_token=None)
         return tokenizer
 
     def test_override_replaces_bundled_template(self, tmp_path: Path) -> None:

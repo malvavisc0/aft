@@ -50,6 +50,7 @@ no-build-isolation-package = ["gptqmodel"]
 [tool.basedpyright]
 typeCheckingMode = "standard"
 extraPaths = ["scripts"]
+exclude = ["backends"]
 
 [tool.ruff]
 line-length = 88

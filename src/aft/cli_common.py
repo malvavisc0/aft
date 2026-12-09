@@ -7,7 +7,9 @@ from aft.ui import console
 #: Maps `--quant-type` to (bits, format, label, output subdirectory).
 _QUANT_TYPES: dict[str, tuple[int, str, str, str]] = {
     "int4": (4, "gptq", "GPTQ Int4", "gptq-int4"),
-    "int8": (8, "gptq", "GPTQ Int8", "gptq-int8"),
+    "int8": (8, "w8a8", "W8A8 Int8 (SmoothQuant)", "w8a8-int8"),
+    "w8a8": (8, "w8a8", "W8A8 Int8 (SmoothQuant)", "w8a8-int8"),
+    "gptq-int8": (8, "gptq", "GPTQ Int8", "gptq-int8"),
     "fp8": (8, "fp8", "FP8", "fp8"),
 }
 

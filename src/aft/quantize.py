@@ -1,4 +1,4 @@
-"""GPTQ / FP8 quantization helpers."""
+"""GPTQ / FP8 quantization helpers (W8A8 lives in aft.w8a8)."""
 
 from __future__ import annotations
 
@@ -10,15 +10,16 @@ import torch
 from loguru import logger
 
 from aft.artifact import sanitize_saved_config, write_provenance
-from aft.calibration import get_calibration_data
+from aft.calibration import apply_chat_template_override, get_calibration_data
 from aft.config import QuantizeConfig
 from aft.errors import AftError
 from aft.model_loading import load_model_inputs, resolve_dtype
 from aft.model_utils import copy_auxiliary_files
 from aft.ui import console
 
-_VALID_FORMATS = {"gptq", "fp8"}
-_VALID_GROUP_SIZES = (-1, 32, 64, 128)
+#: Layers GPTQ intentionally leaves in full precision; they must not count as
+#: coverage gaps. lm_head is the output embedding and is never GPTQ-quantized.
+_COVERAGE_EXEMPT: frozenset[str] = frozenset({"lm_head"})
 
 
 def report_layer_coverage(model: Any, *, strict: bool) -> None:
@@ -37,7 +38,10 @@ def report_layer_coverage(model: Any, *, strict: bool) -> None:
         cls = type(module).__name__
         if "QuantLinear" in cls or hasattr(module, "qweight"):
             quantized.append(name)
-        elif isinstance(module, torch.nn.Linear):
+        elif (
+            isinstance(module, torch.nn.Linear)
+            and name.rsplit(".", 1)[-1] not in _COVERAGE_EXEMPT
+        ):
             unquantized.append(name)
 
     total = len(quantized) + len(unquantized)
@@ -71,49 +75,10 @@ def report_layer_coverage(model: Any, *, strict: bool) -> None:
             )
 
 
-def validate_quant_config(
-    config: QuantizeConfig,
-) -> tuple[bool, str, str]:
-    """Validate format, group size, and FP8 capability.
-
-    Returns ``(is_fp8, quant_label, vllm_quant_arg)``.
-    """
-    if config.format not in _VALID_FORMATS:
-        raise AftError(
-            f"Unknown quantization format '{config.format}'.\n"
-            f"  Valid options: {', '.join(sorted(_VALID_FORMATS))}"
-        )
-
-    is_fp8 = config.format == "fp8"
-    quant_label = "FP8" if is_fp8 else f"GPTQ Int{config.bits}"
-    vllm_quant_arg = "fp8" if is_fp8 else "gptq_marlin"
-
-    if not is_fp8 and config.group_size not in _VALID_GROUP_SIZES:
-        raise AftError(
-            f"Unsupported GPTQ group size {config.group_size}.\n"
-            "  Valid options: 128 (recommended), 64, 32, or -1"
-            " (per-column).\n"
-            "  vLLM's gptq_marlin kernel expects 128 or -1."
-        )
-
-    if is_fp8 and torch.cuda.is_available():
-        major, minor = torch.cuda.get_device_capability()
-        if (major, minor) < (8, 9):
-            console.print(
-                f"[yellow]⚠ This GPU is sm_{major}{minor}; FP8 kernels"
-                f" need sm_89+. The artifact can be written here but"
-                f" cannot be benchmarked or validated on this machine."
-                f" Prefer GPTQ Int4 for a portable artifact.[/yellow]"
-            )
-
-    return is_fp8, quant_label, vllm_quant_arg
-
-
 def load_model_for_quantization(
     model_path: Path,
     config: QuantizeConfig,
     *,
-    is_fp8: bool,
     hf_token: str | None,
 ) -> tuple[Any, Any, Any, list[dict[str, Any]]]:
     """Load config, processor, calibration data, and the GPTQModel.
@@ -123,6 +88,8 @@ def load_model_for_quantization(
     from gptqmodel import GPTQModel
     from gptqmodel import QuantizeConfig as GptqCfg
     from gptqmodel.quantization import FORMAT
+
+    is_fp8 = config.format == "fp8"
 
     hf_config, multimodal, processor, tokenizer = load_model_inputs(
         str(model_path),
@@ -137,12 +104,7 @@ def load_model_for_quantization(
             " are not represented.[/yellow]"
         )
 
-    if config.chat_template:
-        template_path = Path(config.chat_template)
-        if not template_path.is_file():
-            raise AftError(f"Chat template file not found: {template_path}")
-        tokenizer.chat_template = template_path.read_text()
-        console.print(f"[cyan]Chat template override: {template_path}[/cyan]")
+    apply_chat_template_override(tokenizer, config.chat_template)
 
     console.print("[cyan]Building calibration dataset...[/cyan]")
     calibration = get_calibration_data(

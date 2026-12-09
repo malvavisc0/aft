@@ -7,6 +7,7 @@ import re
 from typer.testing import CliRunner
 
 from aft.cli import app
+from aft.cli_common import resolve_quant_type
 
 runner = CliRunner()
 
@@ -56,3 +57,13 @@ class TestCliHelp:
         assert result.exit_code in (0, 2)
         out = _plain(result.output)
         assert "Fine-tune" in out or "Usage" in out
+
+
+class TestQuantTypeMapping:
+    def test_int8_maps_to_w8a8(self) -> None:
+        bits, fmt, _, directory = resolve_quant_type("int8")
+        assert (bits, fmt, directory) == (8, "w8a8", "w8a8-int8")
+
+    def test_gptq_int8_stays_weight_only(self) -> None:
+        _, fmt, _, directory = resolve_quant_type("gptq-int8")
+        assert (fmt, directory) == ("gptq", "gptq-int8")

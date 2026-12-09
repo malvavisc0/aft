@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import torch
 
 from aft.errors import AftError
+
+
+def hf_token_from_env() -> str | None:
+    """HuggingFace API token from the environment, or ``None`` if unset."""
+    return os.getenv("HF_TOKEN") or None
 
 
 def resolve_dtype(hf_config: Any) -> torch.dtype:

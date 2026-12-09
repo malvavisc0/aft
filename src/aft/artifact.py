@@ -29,6 +29,7 @@ def write_provenance(
     quant_label: str,
     revision: str | None,
     n_calibration_samples: int,
+    backend: dict[str, Any] | None = None,
 ) -> None:
     """Record how this artifact was produced, next to the weights."""
     provenance = {
@@ -40,6 +41,8 @@ def write_provenance(
             "bits": config.bits,
             "group_size": config.group_size,
             "desc_act": config.desc_act,
+            "smoothing_strength": config.smoothing_strength,
+            "ignore_layers": config.ignore_layers,
         },
         "calibration": {
             "dataset": config.calibration_dataset,
@@ -55,6 +58,8 @@ def write_provenance(
             else None
         ),
     }
+    if backend is not None:
+        provenance["backend"] = backend
     path = output / "aft_provenance.json"
     path.write_text(json.dumps(provenance, indent=2) + "\n")
     logger.info("Wrote provenance to {}", path)

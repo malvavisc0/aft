@@ -132,7 +132,7 @@ def _recompute_rope_buffers(model: torch.nn.Module) -> int:
     HF architectures:
 
     * Text/"config-driven" rotary modules (``self.config``, ``self.rope_type``):
-      ``inv_freq`` comes from ``ROPE_INIT_FUNCTIONS[rope_type](config, device)``,
+      ``inv_freq`` comes from ``ROPE_INIT_FUNCTIONS[rope_type](config, device=...)``,
       or ``compute_default_rope_parameters`` for ``rope_type == "default"``.
     * Standalone vision rotary modules (``self.dim``, ``self.theta``, no
       config): ``inv_freq = 1 / theta ** (arange(0, dim, 2) / dim)``.
@@ -154,7 +154,9 @@ def _recompute_rope_buffers(model: torch.nn.Module) -> int:
                 if rope_type == "default"
                 else ROPE_INIT_FUNCTIONS[rope_type]
             )
-            inv_freq, attention_scaling = rope_init_fn(config, torch.device("cpu"))
+            inv_freq, attention_scaling = rope_init_fn(
+                config, device=torch.device("cpu")
+            )
             cast(Any, module).attention_scaling = attention_scaling
         elif hasattr(module, "dim") and hasattr(module, "theta"):
             dim = cast(int, module.dim)
@@ -205,8 +207,31 @@ def _collect_meta(
     return meta_params, meta_buffers
 
 
+def _resolve_tied_weights(
+    model: torch.nn.Module, found: dict[str, torch.Tensor], all_names: list[str]
+) -> None:
+    """Fill checkpoint-absent tied weights from their source tensor."""
+    tied = getattr(model, "_tied_weights_keys", None)
+    if not isinstance(tied, dict):
+        return
+    for target, source in tied.items():
+        source_tensor = next(
+            (
+                tensor
+                for name, tensor in found.items()
+                if name == source or name.endswith(f".{source}")
+            ),
+            None,
+        )
+        if source_tensor is None:
+            continue
+        for name in all_names:
+            if name == target or name.endswith(f".{target}"):
+                found.setdefault(name, source_tensor)
+
+
 def _resolve_meta_weights(
-    model_path: Path, all_names: list[str]
+    model: torch.nn.Module, model_path: Path, all_names: list[str]
 ) -> dict[str, torch.Tensor]:
     """Locate and load the named tensors from the checkpoint shards."""
     shards = shards_for(model_path, set(all_names))
@@ -217,6 +242,7 @@ def _resolve_meta_weights(
             "  Quantizing now would silently produce garbage weights."
         )
     found = _load_meta_tensors(set(all_names), shards)
+    _resolve_tied_weights(model, found, all_names)
     missing = set(all_names) - found.keys()
     if missing:
         raise AftError(
@@ -253,7 +279,7 @@ def materialize_meta_params(model: torch.nn.Module, model_path: Path) -> int:
         ", ".join(all_names[:8]) + ("..." if len(all_names) > 8 else ""),
     )
 
-    found = _resolve_meta_weights(model_path, all_names)
+    found = _resolve_meta_weights(model, model_path, all_names)
     materialized = _MetaInstaller(model, found).install_all(meta_params, meta_buffers)
 
     remaining = [n for n, p in model.named_parameters() if p.is_meta]

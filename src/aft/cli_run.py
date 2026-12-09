@@ -276,7 +276,8 @@ def run_cmd(
         str,
         typer.Option(
             "--quant-type",
-            help="Quantization type: int4, int8, or fp8.",
+            help="int4 (GPTQ W4A16), int8/w8a8 (W8A8 INT8 SmoothQuant),"
+            " gptq-int8 (legacy weight-only), or fp8.",
         ),
     ] = "int4",
     gptq_group_size: Annotated[int, typer.Option(help="GPTQ group size.")] = 128,
@@ -284,9 +285,23 @@ def run_cmd(
         bool,
         typer.Option(
             "--desc-act/--no-desc-act",
-            help="Activation order: slower to quantize, higher fidelity (default).",
+            help="GPTQ activation order: slower, higher fidelity (default).",
         ),
     ] = True,
+    smoothing_strength: Annotated[
+        float,
+        typer.Option(
+            "--smoothing-strength",
+            help="SmoothQuant alpha (0-1) for W8A8 INT8.",
+        ),
+    ] = 0.8,
+    ignore_layers: Annotated[
+        str,
+        typer.Option(
+            "--ignore-layers",
+            help="Comma-separated module names/regex excluded from W8A8 quantization.",
+        ),
+    ] = "lm_head",
     calibration: Annotated[
         str,
         typer.Option(
@@ -394,6 +409,8 @@ def run_cmd(
         revision=revision,
         use_chat_template=not no_chat_template,
         chat_template=chat_template,
+        smoothing_strength=smoothing_strength,
+        ignore_layers=require_csv(ignore_layers, option="--ignore-layers"),
     )
 
     paths = _RunPaths(adapter=adapter_dir, merged=merged_dir, quantized=gptq_dir)

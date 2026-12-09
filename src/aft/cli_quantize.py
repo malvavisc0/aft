@@ -5,7 +5,7 @@ from pathlib import Path
 import typer
 from typing_extensions import Annotated
 
-from aft.cli_common import resolve_quant_type
+from aft.cli_common import require_csv, resolve_quant_type
 from aft.cli_ui import banner
 from aft.config import QuantizeConfig
 from aft.errors import AftError
@@ -23,7 +23,8 @@ def quantize_cmd(
         str,
         typer.Option(
             "--quant-type",
-            help="Quantization type: int4, int8, or fp8.",
+            help="int4 (GPTQ W4A16), int8/w8a8 (W8A8 INT8 SmoothQuant),"
+            " gptq-int8 (legacy weight-only), or fp8.",
         ),
     ] = "int4",
     group_size: Annotated[int, typer.Option(help="GPTQ group size.")] = 128,
@@ -31,9 +32,23 @@ def quantize_cmd(
         bool,
         typer.Option(
             "--desc-act/--no-desc-act",
-            help="Activation order: slower to quantize, higher fidelity (default).",
+            help="GPTQ activation order: slower, higher fidelity (default).",
         ),
     ] = True,
+    smoothing_strength: Annotated[
+        float,
+        typer.Option(
+            "--smoothing-strength",
+            help="SmoothQuant alpha (0-1) for W8A8 INT8.",
+        ),
+    ] = 0.8,
+    ignore_layers: Annotated[
+        str,
+        typer.Option(
+            "--ignore-layers",
+            help="Comma-separated module names/regex excluded from W8A8 quantization.",
+        ),
+    ] = "lm_head",
     calibration: Annotated[
         str,
         typer.Option(
@@ -82,13 +97,12 @@ def quantize_cmd(
         typer.Option("--token", help="HF API token. Falls back to HF_TOKEN."),
     ] = None,
 ) -> None:
-    """Quantize an already-merged model (GPTQ int4/int8 or FP8)."""
+    """Quantize an already-merged model (GPTQ, W8A8 INT8, or FP8)."""
     from aft.pipeline import quantize
 
     banner()
 
     q_bits, q_format, _, _ = resolve_quant_type(quant_type)
-    vllm_flag = "fp8" if q_format == "fp8" else "gptq_marlin"
 
     cfg = QuantizeConfig(
         bits=q_bits,
@@ -103,13 +117,14 @@ def quantize_cmd(
         use_chat_template=not no_chat_template,
         chat_template=chat_template,
         strict_layer_coverage=not allow_partial_coverage,
+        smoothing_strength=smoothing_strength,
+        ignore_layers=require_csv(ignore_layers, option="--ignore-layers"),
     )
     try:
         quantize(merged_model, output, cfg, token=token)
     except AftError as exc:
         console.print(f"\n[red]✗ {exc}[/red]")
         raise typer.Exit(1) from exc
-    console.print(f"[dim]vllm serve {output} --quantization {vllm_flag}[/dim]")
 
 
 def push_cmd(

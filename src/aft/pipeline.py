@@ -34,24 +34,19 @@ from aft.meta_tensors import materialize_meta_params
 from aft.model_loading import (
     auto_model_class,
     dtype_bytes,
+    hf_token_from_env,
     load_model_inputs,
     resolve_dtype,
 )
 from aft.model_utils import copy_auxiliary_files, discover_lora_targets
+from aft.quant_spec import validate_quant_config
 from aft.quantize import (
     QuantizedArtifact,
     load_model_for_quantization,
     report_layer_coverage,
-    validate_quant_config,
 )
 from aft.recommend import checkpoint_size_gib
 from aft.ui import console, silence_noisy_loggers
-
-
-def _hf_token() -> str | None:
-    """Resolve HuggingFace token from environment."""
-    return os.getenv("HF_TOKEN") or None
-
 
 _SUPPORTED_TEXT_COLUMNS: frozenset[str] = frozenset(
     {"text", "content", "code", "body", "messages", "conversations"}
@@ -189,7 +184,7 @@ def train(config: TrainConfig) -> Path:
 
     silence_noisy_loggers()
 
-    hf_token = _hf_token()
+    hf_token = hf_token_from_env()
     out = (
         Path(config.output_dir)
         if config.output_dir is not None
@@ -328,7 +323,7 @@ def merge_adapter(
     """Merge LoRA adapter into the base model as safetensors."""
     from peft import PeftModel
 
-    hf_token = _hf_token()
+    hf_token = hf_token_from_env()
     output.mkdir(parents=True, exist_ok=True)
     console.print(f"[cyan]Loading base model on CPU for merge: {base_model}[/cyan]")
     hf_config, _, processor, _ = load_model_inputs(
@@ -388,7 +383,7 @@ def _patch_fp8_device_validation() -> None:
 def quantize(
     model_path: Path, output: Path, config: QuantizeConfig, *, token: str | None = None
 ) -> Path:
-    """Quantize a merged model using GPTQModel."""
+    """Quantize a merged model using the format-specific backend."""
     silence_noisy_loggers()
     # Resolve to absolute paths *before* chdir-ing into the tempdir below —
     # otherwise a relative --model/--output/JSONL-calibration path silently
@@ -402,28 +397,35 @@ def quantize(
             config = replace(
                 config, calibration_dataset=str(calibration_path.resolve())
             )
-    is_fp8, quant_label, vllm_quant_arg = validate_quant_config(config)
+    if config.format == "w8a8":
+        from aft.w8a8 import quantize_w8a8
+
+        return quantize_w8a8(model_path, output, config, token=token)
+    spec = validate_quant_config(config)
+    is_fp8 = config.format == "fp8"
     if is_fp8:
         _patch_fp8_device_validation()
     prev_cwd = os.getcwd()
     try:
         with tempfile.TemporaryDirectory(prefix="gptq_") as tmp_dir:
             os.chdir(tmp_dir)
-            hf_token = token if token is not None else _hf_token()
+            hf_token = token if token is not None else hf_token_from_env()
             output.mkdir(parents=True, exist_ok=True)
             model, processor, _hf_config, calibration = load_model_for_quantization(
-                model_path, config, is_fp8=is_fp8, hf_token=hf_token
+                model_path, config, hf_token=hf_token
             )
             materialize_meta_params(model, model_path)
             # Relax gptqmodel's strict module matching so unrecognised layers
             # can be reported from real coverage instead of aborting the load.
             model.layer_modules_strict = False
             extra_info = f"(group_size={config.group_size})" if not is_fp8 else ""
-            console.print(f"[cyan]Quantizing → {quant_label} {extra_info}...[/cyan]")
+            console.print(f"[cyan]Quantizing → {spec.label} {extra_info}...[/cyan]")
             try:
-                model.quantize(calibration)
+                from gptqmodel import CalibrationConfig
+
+                model.quantize(CalibrationConfig(dataset=calibration))
             except (OSError, RuntimeError, ValueError) as e:
-                raise AftError(f"{quant_label} quantization failed.") from e
+                raise AftError(f"{spec.label} quantization failed.") from e
             report_layer_coverage(model, strict=config.strict_layer_coverage)
             QuantizedArtifact(
                 model=model,
@@ -431,8 +433,8 @@ def quantize(
                 output=output,
                 model_path=model_path,
                 config=config,
-                quant_label=quant_label,
-                vllm_quant_arg=vllm_quant_arg,
+                quant_label=spec.label,
+                vllm_quant_arg=spec.vllm_arg,
                 n_calibration_samples=len(calibration),
             ).save()
             return output
@@ -450,7 +452,7 @@ def push_to_hub(
     """Push a quantized model directory to HuggingFace Hub."""
     from huggingface_hub import HfApi
 
-    resolved_token = token if token is not None else _hf_token()
+    resolved_token = token if token is not None else hf_token_from_env()
     api = HfApi(token=resolved_token)
     console.print(f"[cyan]Creating/verifying repo: {repo_id}[/cyan]")
     api.create_repo(repo_id=repo_id, private=private, exist_ok=True, repo_type="model")

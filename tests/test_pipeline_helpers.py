@@ -17,7 +17,7 @@ import torch
 
 from aft.errors import AftError
 from aft.meta_tensors import materialize_meta_params, shards_for
-from aft.model_loading import is_multimodal, resolve_dtype
+from aft.model_loading import hf_token_from_env, is_multimodal, resolve_dtype
 from aft.model_utils import discover_lora_targets
 from aft.quantize import report_layer_coverage
 
@@ -135,6 +135,13 @@ class TestReportLayerCoverage:
 
         report_layer_coverage(model, strict=True)
 
+    def test_lm_head_is_exempt_from_coverage(self) -> None:
+        model = torch.nn.Module()
+        model.quantized = _FakeQuantLinear()
+        model.lm_head = torch.nn.Linear(4, 4)
+
+        report_layer_coverage(model, strict=True)
+
 
 class TestShardsFor:
     def test_uses_index_map_to_select_only_needed_shards(self, tmp_path: Path) -> None:
@@ -210,3 +217,40 @@ class TestMaterializeMetaParams:
 
         with pytest.raises(AftError, match="no"):
             materialize_meta_params(model, tmp_path)
+
+    def test_materializes_tied_output_embedding(self, tmp_path: Path) -> None:
+        """A checkpoint omits tied lm_head; reuse the embedding tensor."""
+        from safetensors.torch import save_file
+
+        embedding = torch.arange(16, dtype=torch.bfloat16).reshape(4, 4)
+        save_file({"embed.weight": embedding}, str(tmp_path / "model.safetensors"))
+
+        class TiedModel(torch.nn.Module):
+            _tied_weights_keys = {"lm_head.weight": "embed.weight"}
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.embed = torch.nn.Linear(4, 4, bias=False)
+                self.lm_head = torch.nn.Linear(4, 4, bias=False)
+
+        model = TiedModel()
+        with torch.device("meta"):
+            model.embed.weight = torch.nn.Parameter(torch.empty(4, 4))
+            model.lm_head.weight = torch.nn.Parameter(torch.empty(4, 4))
+
+        materialize_meta_params(model, tmp_path)
+
+        assert not model.lm_head.weight.is_meta
+        assert model.lm_head.weight.data_ptr() == model.embed.weight.data_ptr()
+        torch.testing.assert_close(model.lm_head.weight.data, embedding)
+
+
+def test_hf_token_from_env_normalizes_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HF_TOKEN", "secret")
+    assert hf_token_from_env() == "secret"
+    monkeypatch.setenv("HF_TOKEN", "")
+    assert hf_token_from_env() is None
+    monkeypatch.delenv("HF_TOKEN")
+    assert hf_token_from_env() is None

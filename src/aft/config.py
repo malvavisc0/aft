@@ -58,7 +58,7 @@ class TrainConfig:
 
 @dataclass
 class QuantizeConfig:
-    """GPTQ / FP8 quantization phase configuration."""
+    """GPTQ / W8A8 / FP8 quantization phase configuration."""
 
     bits: int = 4
     #: 128 is what vLLM's ``gptq_marlin`` kernel expects (or -1 per-column).
@@ -68,7 +68,7 @@ class QuantizeConfig:
     #: activations (most instruct/reasoning fine-tunes). It is slower to
     #: quantize but the artifact is permanent — prefer quality by default.
     desc_act: bool = True
-    format: str = "gptq"  # "gptq" | "fp8"
+    format: str = "gptq"  # "gptq" | "w8a8" | "fp8"
     calibration_dataset: str = "fineweb-edu"
     n_calibration_samples: int = 128
     calibration_seq_len: int = 2048
@@ -79,8 +79,13 @@ class QuantizeConfig:
     #: Path to a local .jinja chat template that overrides the tokenizer's
     #: bundled one, so calibration matches the serving template.
     chat_template: str | None = None
-    #: Fail if any quantizable layer is unexpectedly skipped by GPTQModel.
+    #: Fail if any quantizable layer is unexpectedly skipped.
     strict_layer_coverage: bool = True
+    #: SmoothQuant smoothing intensity for W8A8 INT8 (0 = none, 1 = full).
+    smoothing_strength: float = 0.8
+    #: Module names/regex (``re:...``) excluded from W8A8 quantization.
+    #: ``lm_head`` is traditionally left in full precision.
+    ignore_layers: list[str] = field(default_factory=lambda: ["lm_head"])
 
 
 @dataclass

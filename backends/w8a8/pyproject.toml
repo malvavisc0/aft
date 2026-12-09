@@ -1,0 +1,24 @@
+[project]
+name = "aft-w8a8-backend"
+version = "0.1.0"
+description = "Isolated llm-compressor backend for aft W8A8 INT8/SmoothQuant quantization."
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "llmcompressor==0.15.0",
+    "compressed-tensors==0.20.1",
+]
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+dev = [
+    "ruff",
+    "basedpyright",
+]
+
+[tool.basedpyright]
+typeCheckingMode = "standard"
+
+[tool.ruff]
+line-length = 88

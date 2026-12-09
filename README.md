@@ -3,7 +3,7 @@
 **Standalone fine-tuning and quantization pipeline for instruction-following models.**
 
 `aft` takes a base model from HuggingFace, fine-tunes it with QLoRA (4-bit NF4),
-merges the adapter, quantizes to GPTQ (Int4/Int8) or FP8, and optionally
+merges the adapter, quantizes to GPTQ Int4, W8A8 INT8 (SmoothQuant), or FP8, and optionally
 publishes the result to HuggingFace Hub — all from a single CLI.
 
 ## Features
@@ -13,7 +13,7 @@ publishes the result to HuggingFace Hub — all from a single CLI.
 - **Automatic parameter tuning** — detects your GPU and model size, then recommends rank, learning rate, batch size, and sequence length
 - **Dataset cleaning** — whitespace normalization, special-character filtering, token-length bounds, language detection, and deduplication
 - **Conversational datasets** — auto-flattens chat-format rows (`messages`/`conversations`) from any schema (OpenAI `role`/`content`, ShareGPT `from`/`value`, OpenAI multi-part content blocks)
-- **Quantization** — GPTQ Int4/Int8 and FP8 quantization via GPTQModel, producing vLLM-ready checkpoints
+- **Quantization** — GPTQ Int4 (GPTQModel), W8A8 INT8 with SmoothQuant (llm-compressor in an isolated env), and FP8, producing vLLM-ready checkpoints
 - **Domain-matched calibration** — code, agentic, and general-web calibration presets; arbitrary HF datasets accepted; activation order on by default for higher fidelity
 - **Clean artifacts** — strips gptqmodel's leaked local temp paths and spurious top-level `rope_parameters` from saved configs
 - **Hub integration** — push quantized models directly to HuggingFace Hub
@@ -43,6 +43,17 @@ Or with pip:
 ```bash
 pip install .
 ```
+
+For W8A8 INT8 support, set up the isolated llm-compressor backend once:
+
+```bash
+uv sync --project backends/w8a8
+```
+
+It has its own `uv.lock` and virtualenv because llm-compressor pins
+torch ≤ 2.14.1 / transformers ≤ 5.21, which conflict with the GPTQModel
+training stack. `aft` invokes it as a subprocess; set `AFT_W8A8_BACKEND`
+to relocate the project.
 
 ## Quick Start
 
@@ -109,6 +120,14 @@ aft run \
     --run-name my-run \
     --output ./models
 
+# W8A8 INT8 + SmoothQuant (needs backends/w8a8 set up)
+aft run \
+    --model Qwen/Qwen2.5-7B \
+    --dataset teknium/OpenHermes-2.5 \
+    --run-name my-w8a8-run \
+    --output ./models \
+    --quant-type int8
+
 # FP8 quantization
 aft run \
     --model Qwen/Qwen2.5-7B \
@@ -116,6 +135,9 @@ aft run \
     --run-name my-fp8-run \
     --output ./models \
     --quant-type fp8
+
+# After W8A8 quantization, serve with vLLM:
+# vllm serve ./models/my-w8a8-run/w8a8-int8 --quantization compressed-tensors
 
 # After FP8 quantization, serve with vLLM:
 # vllm serve ./models/my-fp8-run/fp8 --quantization fp8
@@ -152,16 +174,18 @@ aft run \
 | `--dedup` | off | Remove exact duplicate texts |
 | `--min-tokens` | `10` | Minimum token count |
 | `--max-tokens` | `max-seq-len` | Maximum token count |
-| `--languages` | all | Comma-separated language codes (requires `langdetect`) |
+| `--languages` | all | Comma-separated language codes |
 | `--max-special-ratio` | `0.3` | Max fraction of non-alphanumeric characters |
 
 #### Quantization options
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--quant-type` | `int4` | Quantization type: `int4`, `int8`, or `fp8` |
-| `--gptq-group-size` | `128` | GPTQ group size (int4/int8 only) |
-| `--desc-act` / `--no-desc-act` | `--desc-act` | Activation order — slower to quantize, higher fidelity (int4/int8 only) |
+| `--quant-type` | `int4` | Quantization type: `int4` (GPTQ W4A16), `int8`/`w8a8` (W8A8 INT8 SmoothQuant), `gptq-int8` (legacy weight-only), or `fp8` |
+| `--gptq-group-size` | `128` | GPTQ group size (GPTQ formats only) |
+| `--desc-act` / `--no-desc-act` | `--desc-act` | GPTQ activation order — slower, higher fidelity |
+| `--smoothing-strength` | `0.8` | SmoothQuant alpha (0–1) for W8A8 INT8 |
+| `--ignore-layers` | `lm_head` | Comma-separated names/regex excluded from W8A8 quantization |
 | `--calibration` | `fineweb-edu` | Calibration source: alias (`fineweb-edu`, `starcoder`, `nemotron-agentic`), HF repo id, or JSONL path |
 | `--calibration-samples` | `128` | Number of calibration samples |
 | `--calibration-seq-len` | `2048` | Calibration sequence length |
@@ -181,7 +205,7 @@ aft run \
 
 ### `aft quantize`
 
-Quantize an already-merged fp16 model (GPTQ int4/int8 or FP8).
+Quantize an already-merged fp16 model (GPTQ Int4, W8A8 INT8 SmoothQuant, or FP8).
 
 > **`--model` must be a local directory**, not a HuggingFace repo ID. It
 > expects a fully-merged fp16/bf16 checkpoint (safetensors + config) on
@@ -208,18 +232,26 @@ aft quantize \
     --output ./models/my-run/fp8 \
     --quant-type fp8
 
-# GPTQ Int8
+# W8A8 INT8 + SmoothQuant (first run: uv sync --project backends/w8a8)
+aft quantize \
+    --model ./models/my-run/merged \
+    --output ./models/my-run/w8a8-int8 \
+    --quant-type int8
+
+# Legacy GPTQ Int8 (weight-only)
 aft quantize \
     --model ./models/my-run/merged \
     --output ./models/my-run/gptq-int8 \
-    --quant-type int8
+    --quant-type gptq-int8
 ```
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--quant-type` | `int4` | Quantization type: `int4`, `int8`, or `fp8` |
-| `--group-size` | `128` | GPTQ group size (int4/int8 only). Must be 128, 64, 32, or -1 |
-| `--desc-act` / `--no-desc-act` | `--desc-act` | Activation order — slower to quantize, higher fidelity (int4/int8 only) |
+| `--quant-type` | `int4` | Quantization type: `int4` (GPTQ W4A16), `int8`/`w8a8` (W8A8 INT8 SmoothQuant), `gptq-int8` (legacy weight-only), or `fp8` |
+| `--group-size` | `128` | GPTQ group size (GPTQ formats only). 128, 64, 32, or -1 |
+| `--desc-act` / `--no-desc-act` | `--desc-act` | GPTQ activation order — slower, higher fidelity |
+| `--smoothing-strength` | `0.8` | SmoothQuant alpha (0–1) for W8A8 INT8 |
+| `--ignore-layers` | `lm_head` | Comma-separated names/regex excluded from W8A8 quantization |
 | `--calibration` | `fineweb-edu` | Calibration source: alias (`fineweb-edu`, `starcoder`, `nemotron-agentic`), HF repo id, or JSONL path |
 | `--n-calibration-samples` | `128` | Number of calibration samples |
 | `--calibration-seq-len` | `2048` | Calibration sequence length |
@@ -322,7 +354,7 @@ aft quantize --model ./merged --output ./gptq \
 ```
 
 Calibration texts are rendered through the chat template before tokenization
-(unless `--no-chat-template`), because GPTQ measures activation statistics —
+(unless `--no-chat-template`), because quantization measures activation statistics —
 they must match what the model sees at serving time. If you serve with a
 custom chat template, pass the same file via `--chat-template` here; the
 tokenizer's bundled template is often a minimal one that differs from what
@@ -363,9 +395,12 @@ After quantization, the output directory is ready for vLLM. The `--quantization`
 depends on the quantization type:
 
 ```bash
-# GPTQ Int4 / Int8
+# GPTQ Int4 / legacy Int8
 vllm serve ./models/my-run/gptq-int4 --quantization gptq_marlin
 vllm serve ./models/my-run/gptq-int8 --quantization gptq_marlin
+
+# W8A8 INT8 (compressed-tensors)
+vllm serve ./models/my-run/w8a8-int8 --quantization compressed-tensors
 
 # FP8
 vllm serve ./models/my-run/fp8 --quantization fp8
@@ -374,11 +409,20 @@ vllm serve ./models/my-run/fp8 --quantization fp8
 The `gptq_marlin` kernel provides near-native inference speed for GPTQ-quantized
 models; FP8 requires Hopper GPUs (H100/H200) or newer for optimal performance.
 
+> **W8A8 INT8 hardware note.** vLLM's CUTLASS INT8 kernel currently rejects
+> Blackwell-class devices (SM ≥ 100, e.g. GB10): it reports `Int8 not supported
+> on SM121`. W8A8 INT8 is therefore supported on Turing/Ampere/Ada/Hopper
+> (SM 75–90). On Blackwell, use FP8 instead. `compressed-tensors` also exposes
+> Triton and Humming INT8 kernels; force them with
+> `VLLM_DISABLED_KERNELS=CutlassInt8ScaledMMLinearKernel` only after validating
+> accuracy and stability on your GPU.
+
 ## Environment Variables
 
 | Variable | Description |
 |----------|-------------|
 | `HF_TOKEN` | HuggingFace API token for gated models and Hub uploads |
+| `AFT_W8A8_BACKEND` | Path to the isolated llm-compressor project (default: `backends/w8a8` in the source checkout) |
 | `LOGURU_LEVEL` | Set to `DEBUG` for verbose pipeline logging (default: `INFO`) |
 
 ## Output Structure
@@ -392,7 +436,8 @@ The quantized output directory name depends on `--quant-type`:
 ├── checkpoints/      # Training checkpoints
 ├── merged/           # Merged fp16 model
 └── gptq-int4/        # GPTQ Int4 model (default, vLLM-ready)
-    gptq-int8/        # GPTQ Int8 model (--quant-type int8)
+    gptq-int8/        # Legacy GPTQ Int8 (--quant-type gptq-int8)
+    w8a8-int8/        # W8A8 INT8 SmoothQuant (--quant-type int8)
     fp8/              # FP8 model (--quant-type fp8)
 ```
 
@@ -474,13 +519,15 @@ $ aft recommend --model Qwen/Qwen2.5-7B
 
 Full 16-bit fine-tuning of a 7B model requires ~14 GB of VRAM just for the model weights, plus memory for optimizer states and gradients. QLoRA reduces this to ~4 GB by quantizing the base model to 4-bit NF4, then training only low-rank adapter matrices (~0.5% of total parameters). This makes fine-tuning feasible on consumer GPUs with 8–24 GB VRAM.
 
-### Why GPTQ over AWQ?
+### Why GPTQ for Int4 and llm-compressor for W8A8?
 
-GPTQ was chosen because:
+GPTQ (via GPTQModel) remains the Int4 path because:
 - **vLLM integration** — vLLM has first-class support for GPTQ via the `gptq_marlin` kernel, giving near-native inference speed.
 - **Calibration flexibility** — GPTQ supports arbitrary calibration datasets (default: `fineweb-edu`), and `aft` ships domain-matched presets (code, agentic) so you can tune quantization quality for your model's serving traffic.
 - **Activation order by default** — `--desc-act` is on by default, reordering weight columns by activation magnitude before quantizing for measurably lower loss on instruct/reasoning fine-tunes. The cost is one-time slower quantization; the artifact is permanent.
 - **Active development** — GPTQModel (used by this tool) is actively maintained with broad model architecture support.
+
+W8A8 INT8 needs *activation* quantization, which GPTQModel does not implement. `aft` uses llm-compressor's reference SmoothQuant + GPTQ W8A8 recipe and emits a compressed-tensors artifact. Because llm-compressor pins torch/transformers below the training stack, it runs in the isolated `backends/w8a8` uv project; the training environment keeps torch 2.15 / transformers 5.27.
 
 ### Why these LoRA target modules?
 

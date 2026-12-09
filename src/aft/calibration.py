@@ -89,6 +89,17 @@ def apply_chat_template(tokenizer: Any, text: str) -> str:
     )
 
 
+def apply_chat_template_override(tokenizer: Any, chat_template: str | None) -> None:
+    """Replace the tokenizer's bundled chat template with a local file."""
+    if chat_template is None:
+        return
+    path = Path(chat_template)
+    if not path.is_file():
+        raise AftError(f"Chat template file not found: {path}")
+    tokenizer.chat_template = path.read_text()
+    console.print(f"[cyan]Chat template override: {path}[/cyan]")
+
+
 def _collect_texts(data: Any, n_samples: int, preferred_field: str | None) -> list[str]:
     """Pull up to ``n_samples`` non-empty texts from a streaming dataset."""
     texts: list[str] = []
