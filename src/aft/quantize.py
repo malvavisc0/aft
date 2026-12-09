@@ -189,11 +189,7 @@ def _load_hf_calibration(
     return _collect_texts(data, n_samples, None)
 
 
-def _resolve_calibration_texts(
-    tokenizer: Any,
-    dataset_name: str,
-    n_samples: int,
-) -> list[str]:
+def _resolve_calibration_texts(dataset_name: str, n_samples: int) -> list[str]:
     """Resolve a calibration source name into raw text samples."""
     import datasets as hf_datasets
 
@@ -257,7 +253,7 @@ def get_calibration_data(
     use_chat_template: bool = False,
 ) -> list[dict[str, Any]]:
     """Build tokenized calibration samples for GPTQ / FP8 quantization."""
-    texts = _resolve_calibration_texts(tokenizer, dataset_name, n_samples)
+    texts = _resolve_calibration_texts(dataset_name, n_samples)
 
     if not texts:
         raise AftError(

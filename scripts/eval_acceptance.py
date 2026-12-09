@@ -19,6 +19,7 @@ Usage (local, GPU free; run with the vLLM venv's python):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import re
 import sys
@@ -99,10 +100,8 @@ def _parse_block_body(body: str) -> list[dict] | None:
             re.DOTALL,
         ):
             val = pm.group(2).strip()
-            try:
+            with contextlib.suppress(json.JSONDecodeError, ValueError):
                 val = json.loads(val)
-            except (json.JSONDecodeError, ValueError):
-                pass
             args[pm.group(1)] = val
         out.append({"name": name, "arguments": args})
     return out or None
@@ -272,7 +271,9 @@ def main() -> int:
     n_with_tool_calls = 0
     n_with_tool_results = 0
     n_thinking_complete = 0
-    for i, (output, (prompt_msgs, tools)) in enumerate(zip(outputs, prompts)):
+    for i, (output, (prompt_msgs, tools)) in enumerate(
+        zip(outputs, prompts, strict=True)
+    ):
         gen = output.outputs[0].text
         thinking, response = split_thinking(gen)
         calls = parse_tool_calls(response)

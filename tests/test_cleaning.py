@@ -152,9 +152,11 @@ class TestLanguageFilter:
                 raise ImportError("No module named 'langdetect'")
             return real_import(name, *args, **kwargs)  # type: ignore[no-any-return]
 
-        with patch.object(builtins, "__import__", side_effect=mock_import):
-            with pytest.raises(AftError, match="langdetect"):
-                clean_dataset(ds, tokenizer, languages=["en"], min_tokens=1)
+        with (
+            patch.object(builtins, "__import__", side_effect=mock_import),
+            pytest.raises(AftError, match="langdetect"),
+        ):
+            clean_dataset(ds, tokenizer, languages=["en"], min_tokens=1)
 
 
 class TestCleanDatasetEdgeCases:
@@ -288,6 +290,6 @@ class TestResolveDatasetSplit:
 
     def test_returns_preferred_when_enumeration_fails(self) -> None:
         with patch(
-            "datasets.get_dataset_split_names", side_effect=Exception("offline")
+            "datasets.get_dataset_split_names", side_effect=ConnectionError("offline")
         ):
             assert resolve_dataset_split("org/repo", "train") == "train"

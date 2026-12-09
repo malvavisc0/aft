@@ -508,7 +508,7 @@ def _convert_c(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
                 _canonicalize_message(m, j)
                 for j, m in enumerate(json.loads(r["messages"]))
             ]
-        except BadRow, json.JSONDecodeError:
+        except (BadRow, json.JSONDecodeError):
             dropped += 1
             continue
         out.append(
@@ -604,7 +604,7 @@ def _load_c() -> list[dict[str, Any]]:
     for r in _rows(ds):
         try:
             q = json.loads(r["quality_scores"]).get("overall", 0)
-        except json.JSONDecodeError, AttributeError:
+        except (json.JSONDecodeError, AttributeError):
             q = 0
         if q >= 0.85:
             rows.append(r)
@@ -698,7 +698,7 @@ def _histogram(values: Sequence[int], buckets: Sequence[int]) -> str:
                 break
         else:
             counts[-1] += 1
-    parts = [f"≤{b}:{c}" for b, c in zip(buckets, counts[:-1])]
+    parts = [f"≤{b}:{c}" for b, c in zip(buckets, counts[:-1], strict=True)]
     parts.append(f">{buckets[-1]}:{counts[-1]}")
     return " ".join(parts)
 
@@ -851,7 +851,7 @@ def run_self_test() -> int:
             fn()
         except BadRow as exc:
             print(f"  [ok] {name}: rejected ({exc})")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - harness reports any failure
             print(f"  [FAIL] {name}: raised {type(exc).__name__}: {exc}")
             failures += 1
         else:
@@ -860,7 +860,7 @@ def run_self_test() -> int:
     try:
         _self_test_b_conversion()
         print("  [ok] b-conversion: synthetic row converts and validates")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - harness reports any failure
         print(f"  [FAIL] b-conversion: {type(exc).__name__}: {exc}")
         failures += 1
     if failures:
@@ -1052,8 +1052,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if not args.namespace:
         print(
-            "A HF namespace is required to push"
-            " (--namespace or HF_NAMESPACE env var).",
+            "A HF namespace is required to push (--namespace or HF_NAMESPACE env var).",
             file=sys.stderr,
         )
         return 1

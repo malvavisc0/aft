@@ -135,7 +135,7 @@ def resolve_dataset_split(
 
     try:
         splits = hf_datasets.get_dataset_split_names(repo_id, token=token)
-    except Exception:
+    except (OSError, ValueError):
         # Can't enumerate (offline, gated, network) — let load_dataset raise
         # the real, actionable error rather than guessing here.
         return preferred

@@ -29,6 +29,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import re
 from typing import Any, Sequence
@@ -79,10 +80,8 @@ def _parse_block_body(body: str) -> list[dict[str, Any]] | None:
         args: dict[str, Any] = {}
         for pm in re.finditer(pm_re, fn_match.group(2), re.DOTALL):
             val: Any = pm.group(2).strip()
-            try:
+            with contextlib.suppress(json.JSONDecodeError, ValueError):
                 val = json.loads(val)
-            except (json.JSONDecodeError, ValueError):
-                pass
             args[pm.group(1)] = val
         out.append({"name": fn_match.group(1), "arguments": args})
     return out or None
@@ -146,7 +145,7 @@ def _check_kadane(code: str | None) -> bool:
     namespace: dict[str, Any] = {}
     try:
         exec(code, namespace)  # noqa: S102 - fixed local probe input
-    except Exception:
+    except Exception:  # noqa: BLE001 - candidate code may raise anything
         return False
     fn = namespace.get("max_subarray_sum")
     if not callable(fn):
@@ -159,7 +158,7 @@ def _check_kadane(code: str | None) -> bool:
     for nums, expected in cases:
         try:
             got = fn(list(nums))
-        except Exception:
+        except Exception:  # noqa: BLE001 - candidate code may raise anything
             return False
         if got != expected:
             return False

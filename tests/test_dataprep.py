@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -10,7 +11,7 @@ import torch
 from aft.dataprep import IGNORE_INDEX, normalize_message, tokenize_with_template
 from aft.errors import AftError
 
-TEMPLATE = open("experiments/qwen3.5/chat_template.jinja").read()
+TEMPLATE = Path("experiments/qwen3.5/chat_template.jinja").read_text()
 
 
 class _FakeTokenizer:
@@ -120,7 +121,7 @@ def _render_text(messages: list[dict[str, Any]]) -> str:
 
 def _label_string(labels: torch.Tensor, ids: torch.Tensor, size: int) -> str:
     parts: list[str] = []
-    for lab, i in zip(labels[:size].tolist(), ids[:size].tolist()):
+    for lab, i in zip(labels[:size].tolist(), ids[:size].tolist(), strict=True):
         parts.append(chr(i) if lab != IGNORE_INDEX else "_")
     return "".join(parts)
 

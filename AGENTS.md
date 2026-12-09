@@ -37,6 +37,7 @@ maintain what you write, so every line is a liability. Write the fewest
 lines that fully solve the problem, and nothing more.
 
 ## Rules
+Full standard: `CODING_STANDARDS.md` (binding, incl. no-fallback table).
 - DRY, KISS
 - No unnecessary complexity
 - No defensive fallbacks / over-engineering

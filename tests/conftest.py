@@ -14,7 +14,7 @@ class FakeTokenizer:
         self._tokens_per_char = tokens_per_char
 
     def __call__(
-        self, text: str, return_length: bool = False, **kwargs: Any
+        self, text: str, return_length: bool = False, **_kwargs: Any
     ) -> dict[str, Any]:
         length = max(1, len(text) * self._tokens_per_char)
         result: dict[str, Any] = {}

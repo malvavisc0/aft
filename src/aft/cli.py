@@ -119,15 +119,14 @@ def _resume_mismatches(
 
 def _verify_resume_compatibility(
     quant_dir: Path,
-    model: str,
     quant_cfg: object,
     revision: str | None,
 ) -> None:
-    """Refuse to resume into an output directory built from different inputs.
+    """Refuse to resume into an output directory built from different settings.
 
     File existence alone says nothing about *what* produced those files.
     `aft_provenance.json` (written by the quantize phase) lets us compare the
-    source model, revision, and quantization settings before reusing them.
+    quantization settings and source revision before reusing them.
     """
     import json
 
@@ -449,14 +448,13 @@ def _resolve_resume_skips(
     adapter_dir: Path,
     merged_dir: Path,
     gptq_dir: Path,
-    model: str,
     quant_cfg: object,
     revision: str | None,
 ) -> tuple[bool, bool, bool]:
     """Return ``(skip_finetune, skip_merge, skip_quantize)`` for ``--resume``."""
     if not resume:
         return False, False, False
-    _verify_resume_compatibility(gptq_dir, model, quant_cfg, revision)
+    _verify_resume_compatibility(gptq_dir, quant_cfg, revision)
     skip_finetune = (
         adapter_dir.exists() and (adapter_dir / "adapter_config.json").exists()
     )
@@ -489,6 +487,74 @@ def _print_pipeline_summary(
     summary.add_row("Merged", str(merged_dir))
     summary.add_row(q_label, str(gptq_dir))
     console.print(Panel(summary, border_style="green", expand=False))
+
+
+def _quantize_base_model(
+    model: str,
+    gptq_dir: Path,
+    quant_cfg: "QuantizeConfig",
+    q_label: str,
+    steps: list[str],
+) -> None:
+    """Quantize the base model directly — no SFT, no adapter, no merge."""
+    from aft.errors import AftError
+    from aft.pipeline import quantize
+
+    console.print(
+        "[yellow]⚠ --base-model-only: quantizing the base model"
+        " directly, skipping SFT and merge.[/yellow]"
+    )
+    _step_bar(0, steps)
+    try:
+        quantize(Path(model), gptq_dir, quant_cfg)
+    except AftError as exc:
+        console.print(f"\n[red]✗ {exc}[/red]")
+        raise typer.Exit(1) from exc
+    _step_bar(len(steps), steps)
+    console.print(f"[bold green]✓ {q_label} → {gptq_dir}[/bold green]")
+
+
+def _phase_sft(skip_finetune: bool, adapter_dir: Path, cfg: "TrainConfig") -> None:
+    """Run SFT, or validate and report reuse of an existing adapter."""
+    from aft.pipeline import train
+
+    if not skip_finetune:
+        train(cfg)
+    elif not adapter_dir.exists():
+        console.print(
+            f"[red]✗ --skip-finetune set but adapter not found: {adapter_dir}[/red]"
+        )
+        raise typer.Exit(1)
+    else:
+        console.print(
+            f"[yellow]⚠ Skipping SFT — using existing adapter: {adapter_dir}[/yellow]"
+        )
+
+
+def _phase_merge(
+    skip_merge: bool,
+    model: str,
+    adapter_dir: Path,
+    merged_dir: Path,
+    *,
+    trust_remote_code: bool,
+    revision: str | None,
+) -> None:
+    """Merge the LoRA adapter, or report reuse of an existing merged model."""
+    if skip_merge:
+        console.print(
+            f"[yellow]⚠ Skipping merge — using existing: {merged_dir}[/yellow]"
+        )
+        return
+    from aft.pipeline import merge_adapter
+
+    merge_adapter(
+        model,
+        adapter_dir,
+        merged_dir,
+        trust_remote_code=trust_remote_code,
+        revision=revision,
+    )
 
 
 @app.command("run")
@@ -634,7 +700,7 @@ def run_cmd(
 ) -> None:
     """Full pipeline: QLoRA SFT → merge LoRA → quantize."""
     from aft.errors import AftError
-    from aft.pipeline import merge_adapter, quantize, train
+    from aft.pipeline import quantize
 
     _banner()
 
@@ -667,86 +733,61 @@ def run_cmd(
     # ── Direct base-model quantization (no SFT, no merge) ──────────────
     # The only viable route for models too large to train or merge locally.
     if base_model_only:
-        console.print(
-            "[yellow]⚠ --base-model-only: quantizing the base model"
-            " directly, skipping SFT and merge.[/yellow]"
-        )
-        _step_bar(0, steps)
-        try:
-            quantize(Path(model), gptq_dir, quant_cfg)
-        except AftError as exc:
-            console.print(f"\n[red]✗ {exc}[/red]")
-            raise typer.Exit(1) from exc
-        _step_bar(len(steps), steps)
-        console.print(f"[bold green]✓ {q_label} → {gptq_dir}[/bold green]")
+        _quantize_base_model(model, gptq_dir, quant_cfg, q_label, steps)
         return
 
     resume_ft, resume_merge, resume_quant = _resolve_resume_skips(
-        resume, adapter_dir, merged_dir, gptq_dir, model, quant_cfg, revision
+        resume, adapter_dir, merged_dir, gptq_dir, quant_cfg, revision
     )
     skip_finetune = skip_finetune or resume_ft
     skip_merge = resume_merge
     skip_quantize = skip_quantize or resume_quant
 
+    cfg = _build_train_config(
+        model=model,
+        dataset_ids=dataset_ids,
+        run_name=run_name,
+        base_dir=base_dir,
+        lora_rank=lora_rank,
+        lora_alpha=lora_alpha,
+        lora_dropout=lora_dropout,
+        max_seq_len=max_seq_len,
+        epochs=epochs,
+        batch_size=batch_size,
+        grad_accum=grad_accum,
+        learning_rate=learning_rate,
+        max_samples=max_samples,
+        clean=clean,
+        dedup=dedup,
+        min_tokens=min_tokens,
+        max_tokens=max_tokens,
+        lang_list=lang_list,
+        max_special_ratio=max_special_ratio,
+        trust_remote_code=trust_remote_code,
+        revision=revision,
+        target_module_list=target_module_list,
+        format=format,
+        mask_strategy=mask_strategy,
+        chat_template=chat_template,
+        enable_thinking=enable_thinking,
+        reasoning_effort=reasoning_effort,
+        tool_call_format=tool_call_format,
+    )
+
     try:
         _step_bar(0, steps)
-        if not skip_finetune:
-            cfg = _build_train_config(
-                model=model,
-                dataset_ids=dataset_ids,
-                run_name=run_name,
-                base_dir=base_dir,
-                lora_rank=lora_rank,
-                lora_alpha=lora_alpha,
-                lora_dropout=lora_dropout,
-                max_seq_len=max_seq_len,
-                epochs=epochs,
-                batch_size=batch_size,
-                grad_accum=grad_accum,
-                learning_rate=learning_rate,
-                max_samples=max_samples,
-                clean=clean,
-                dedup=dedup,
-                min_tokens=min_tokens,
-                max_tokens=max_tokens,
-                lang_list=lang_list,
-                max_special_ratio=max_special_ratio,
-                trust_remote_code=trust_remote_code,
-                revision=revision,
-                target_module_list=target_module_list,
-                format=format,
-                mask_strategy=mask_strategy,
-                chat_template=chat_template,
-                enable_thinking=enable_thinking,
-                reasoning_effort=reasoning_effort,
-                tool_call_format=tool_call_format,
-            )
-            train(cfg)
-        elif not adapter_dir.exists():
-            console.print(
-                f"[red]✗ --skip-finetune set but adapter not found: {adapter_dir}[/red]"
-            )
-            raise typer.Exit(1)
-        else:
-            console.print(
-                f"[yellow]⚠ Skipping SFT — using existing adapter:"
-                f" {adapter_dir}[/yellow]"
-            )
+        _phase_sft(skip_finetune, adapter_dir, cfg)
 
         # ── Phase 2: Merge LoRA ────────────────────────────────────────
         _step_bar(1, steps)
-        if skip_merge:
-            console.print(
-                f"[yellow]⚠ Skipping merge — using existing: {merged_dir}[/yellow]"
-            )
-        else:
-            merge_adapter(
-                model,
-                adapter_dir,
-                merged_dir,
-                trust_remote_code=trust_remote_code,
-                revision=revision,
-            )
+        _phase_merge(
+            skip_merge,
+            model,
+            adapter_dir,
+            merged_dir,
+            trust_remote_code=trust_remote_code,
+            revision=revision,
+        )
 
         if skip_quantize:
             console.print(

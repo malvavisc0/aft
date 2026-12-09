@@ -16,7 +16,7 @@ class TestDetectSystemRam:
     def test_valid_meminfo(self) -> None:
         fake_content = "MemTotal:       32768000 kB\nMemFree:        16384000 kB\n"
         mock_file = MagicMock()
-        mock_file.__enter__ = lambda s: iter(fake_content.splitlines(True))
+        mock_file.__enter__ = lambda _s: iter(fake_content.splitlines(True))
         mock_file.__exit__ = MagicMock(return_value=False)
         with patch("builtins.open", return_value=mock_file):
             ram = detect_system_ram_mib()
@@ -30,7 +30,7 @@ class TestDetectSystemRam:
     def test_invalid_content(self) -> None:
         fake_content = "MemTotal:       not-a-number kB\n"
         mock_file = MagicMock()
-        mock_file.__enter__ = lambda s: iter(fake_content.splitlines(True))
+        mock_file.__enter__ = lambda _s: iter(fake_content.splitlines(True))
         mock_file.__exit__ = MagicMock(return_value=False)
         with patch("builtins.open", return_value=mock_file):
             ram = detect_system_ram_mib()

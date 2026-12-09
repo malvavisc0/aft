@@ -51,7 +51,7 @@ line-length = 88
 target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "W"]
+select = ["E", "F", "I", "W", "B", "BLE", "ARG", "ERA", "SIM"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["aft"]
