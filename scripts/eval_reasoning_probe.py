@@ -26,10 +26,12 @@ Usage:
         --output experiments/oxcoder-9b/eval_gptq_int4.json
 """
 
+# Runs against a vLLM-served endpoint; openai is not a project dependency.
+# pyright: reportMissingImports=false
+
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
 import re
 from typing import Any, Sequence
@@ -62,6 +64,18 @@ def parse_tool_calls(text: str) -> list[dict[str, Any]] | None:
     return calls if found else None
 
 
+def _try_parse_json_value(raw: str) -> Any:
+    """Parse a tool-argument JSON value, keeping the raw string on failure.
+
+    Tool arguments are untrusted model output; a non-JSON parameter value is
+    still usable as a plain string.
+    """
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw
+
+
 def _parse_block_body(body: str) -> list[dict[str, Any]] | None:
     """Parse one tool-call block body (json or xml format)."""
     if body.startswith("{"):
@@ -79,10 +93,7 @@ def _parse_block_body(body: str) -> list[dict[str, Any]] | None:
     for fn_match in re.finditer(fn_re, body, re.DOTALL):
         args: dict[str, Any] = {}
         for pm in re.finditer(pm_re, fn_match.group(2), re.DOTALL):
-            val: Any = pm.group(2).strip()
-            with contextlib.suppress(json.JSONDecodeError, ValueError):
-                val = json.loads(val)
-            args[pm.group(1)] = val
+            args[pm.group(1)] = _try_parse_json_value(pm.group(2).strip())
         out.append({"name": fn_match.group(1), "arguments": args})
     return out or None
 

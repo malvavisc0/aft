@@ -16,14 +16,17 @@ Usage (local, GPU free; run with the vLLM venv's python):
         --num-prompts 10
 """
 
+# Runs inside the vLLM serving venv; vllm is not a project dependency.
+# pyright: reportMissingImports=false
+
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
 import re
 import sys
 from pathlib import Path
+from typing import Any, cast
 
 # Delimiters in the v22 template, built from chr() to keep this file
 # free of literal tool-call markers that confuse editors/formatters.
@@ -35,14 +38,14 @@ TH_OPEN = chr(60) + "think" + chr(62)
 TH_CLOSE = chr(60) + "/think" + chr(62)
 
 
-def parse_tool_calls(text: str) -> list[dict] | None:
+def parse_tool_calls(text: str) -> list[dict[str, Any]] | None:
     """Return parsed tool-call dicts, or None if unparseable.
 
     For the json format each block body is a single JSON object with
     "name" and "arguments".  For xml the body holds <function=...>
     blocks; those are parsed leniently.
     """
-    calls: list[dict] = []
+    calls: list[dict[str, Any]] = []
     idx = 0
     found = False
     while True:
@@ -64,7 +67,7 @@ def parse_tool_calls(text: str) -> list[dict] | None:
     return calls
 
 
-def _parse_block_body(body: str) -> list[dict] | None:
+def _parse_block_body(body: str) -> list[dict[str, Any]] | None:
     """Parse one tool-call block body (json or xml format)."""
     if body.startswith("{"):
         try:
@@ -74,7 +77,7 @@ def _parse_block_body(body: str) -> list[dict] | None:
         if not isinstance(obj, dict) or "name" not in obj:
             return None
         return [obj]
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     for fn_match in re.finditer(
         chr(60)
         + r"function=(\w+)"
@@ -87,7 +90,7 @@ def _parse_block_body(body: str) -> list[dict] | None:
         re.DOTALL,
     ):
         name = fn_match.group(1)
-        args: dict = {}
+        args: dict[str, Any] = {}
         for pm in re.finditer(
             chr(60)
             + r"parameter=(\w+)"
@@ -99,12 +102,21 @@ def _parse_block_body(body: str) -> list[dict] | None:
             fn_match.group(2),
             re.DOTALL,
         ):
-            val = pm.group(2).strip()
-            with contextlib.suppress(json.JSONDecodeError, ValueError):
-                val = json.loads(val)
-            args[pm.group(1)] = val
+            args[pm.group(1)] = _try_parse_json_value(pm.group(2).strip())
         out.append({"name": name, "arguments": args})
     return out or None
+
+
+def _try_parse_json_value(raw: str) -> Any:
+    """Parse a tool-argument JSON value, keeping the raw string on failure.
+
+    Tool arguments are untrusted model output; a non-JSON parameter value is
+    still usable as a plain string.
+    """
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw
 
 
 def has_tool_results(text: str) -> bool:
@@ -184,9 +196,12 @@ def main() -> int:
 
     ds = load_dataset(args.eval_dataset, split="train")
     print(f"Loaded {len(ds)} eval rows from {args.eval_dataset}")
-    rows = [(json.loads(r["messages"]), json.loads(r["tools"])) for r in ds]
+    rows: list[tuple[list[dict[str, Any]], list[dict[str, Any]]]] = []
+    for raw_row in ds:
+        row = cast(dict[str, Any], raw_row)
+        rows.append((json.loads(row["messages"]), json.loads(row["tools"])))
 
-    prompts: list[tuple[list[dict], list]] = []
+    prompts: list[tuple[list[dict[str, Any]], list[dict[str, Any]]]] = []
     for msgs, tools in rows:
         built = build_prompt(msgs)
         if built is not None:
@@ -217,6 +232,7 @@ def main() -> int:
 
     # Optionally load the base model for comparison
     base_llm: LLM | None = None
+    active_llm: LLM
     if args.base_model:
         base_kwargs: dict = {
             "model": str(args.base_model),
@@ -236,10 +252,13 @@ def main() -> int:
         import gc
 
         gc.collect()
-        torch.cuda.empty_cache() if torch.cuda.is_available() else None
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         base_llm = LLM(**base_kwargs)
+        active_llm = base_llm
+    else:
+        active_llm = llm
 
-    active_llm = base_llm or llm
     active_tok = active_llm.get_tokenizer()
 
     rendered: list[str] = []

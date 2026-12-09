@@ -1,21 +1,27 @@
 """Core pipeline: QLoRA SFT → Merge → GPTQ Quantize → Push to Hub.
 
 This module is a thin orchestrator.  All architecture introspection,
-model loading, and quantization logic lives in :mod:`aft.model_utils`
-and :mod:`aft.quantize` so each concern is small and testable.
+model loading, and quantization logic lives in :mod:`aft.model_loading`,
+:mod:`aft.meta_tensors`, and :mod:`aft.quantize` so each concern is small
+and testable.
 """
 
 from __future__ import annotations
 
 import os
 import tempfile
+from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
 import torch
 from loguru import logger
 
+from aft.calibration import is_calibration_alias
 from aft.cleaning import (
+    CleanOptions,
+    clean_dataset,
     flatten_row_to_text,
     parse_dataset_spec,
     resolve_dataset_split,
@@ -24,19 +30,18 @@ from aft.cleaning import (
 from aft.config import QuantizeConfig, TrainConfig
 from aft.dataprep import stack_messages, tokenize_dataset
 from aft.errors import AftError
-from aft.model_utils import (
+from aft.meta_tensors import materialize_meta_params
+from aft.model_loading import (
     auto_model_class,
-    copy_auxiliary_files,
-    discover_lora_targets,
     dtype_bytes,
     load_model_inputs,
-    materialize_meta_params,
     resolve_dtype,
 )
+from aft.model_utils import copy_auxiliary_files, discover_lora_targets
 from aft.quantize import (
+    QuantizedArtifact,
     load_model_for_quantization,
     report_layer_coverage,
-    save_quantized_artifact,
     validate_quant_config,
 )
 from aft.recommend import checkpoint_size_gib
@@ -70,7 +75,7 @@ def _load_training_texts(datasets: list[str], hf_token: str | None) -> list[str]
                 f"  Columns found: {', '.join(ds.column_names)}"
             )
         for row in ds:
-            text = flatten_row_to_text(row)
+            text = flatten_row_to_text(cast(Mapping[str, Any], row))
             if text:
                 all_texts.append(text)
     return all_texts
@@ -118,8 +123,6 @@ def _build_train_dataset(
     """Build the train dataset and the dataset-specific ``SFTConfig`` kwargs."""
     import datasets as hf_datasets
 
-    from aft.cleaning import clean_dataset
-
     if config.format not in ("text", "messages"):
         raise AftError(
             f"Unknown dataset format: {config.format!r}. Expected 'text' or 'messages'."
@@ -157,14 +160,19 @@ def _build_train_dataset(
         dataset = dataset.select(range(min(config.max_samples, len(dataset))))
 
     if config.clean:
+        max_tokens = (
+            config.max_tokens if config.max_tokens is not None else config.max_seq_len
+        )
         dataset = clean_dataset(
             dataset,
             tokenizer,
-            dedup=config.dedup,
-            min_tokens=config.min_tokens,
-            max_tokens=config.max_tokens or config.max_seq_len,
-            languages=config.languages,
-            max_special_ratio=config.max_special_ratio,
+            CleanOptions(
+                dedup=config.dedup,
+                min_tokens=config.min_tokens,
+                max_tokens=max_tokens,
+                languages=config.languages,
+                max_special_ratio=config.max_special_ratio,
+            ),
         )
     return dataset, {
         "dataset_text_field": "text",
@@ -176,20 +184,21 @@ def train(config: TrainConfig) -> Path:
     """Run QLoRA supervised fine-tuning."""
     from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
     from transformers import BitsAndBytesConfig
-    from trl import SFTConfig, SFTTrainer
+    from trl.trainer.sft_config import SFTConfig
+    from trl.trainer.sft_trainer import SFTTrainer
 
     silence_noisy_loggers()
 
     hf_token = _hf_token()
     out = (
         Path(config.output_dir)
-        if config.output_dir
+        if config.output_dir is not None
         else Path("models") / config.run_name
     )
     adapter_dir = out / "adapter"
     adapter_dir.mkdir(parents=True, exist_ok=True)
 
-    hf_config, multimodal, processor, tokenizer = load_model_inputs(
+    hf_config, _, processor, tokenizer = load_model_inputs(
         config.base_model,
         trust_remote_code=config.trust_remote_code,
         token=hf_token,
@@ -236,13 +245,13 @@ def train(config: TrainConfig) -> Path:
 
     dataset, sft_dataset_kwargs = _build_train_dataset(config, tokenizer, hf_token)
 
-    _total_steps = max(
+    total_steps = max(
         1,
         len(dataset)
         * config.num_epochs
         // (config.per_device_batch_size * config.gradient_accumulation_steps),
     )
-    _warmup_steps = max(1, int(_total_steps * config.warmup_ratio))
+    warmup_steps = max(1, int(total_steps * config.warmup_ratio))
     bf16_ok = torch.cuda.is_bf16_supported()
 
     args = SFTConfig(
@@ -251,7 +260,7 @@ def train(config: TrainConfig) -> Path:
         per_device_train_batch_size=config.per_device_batch_size,
         gradient_accumulation_steps=config.gradient_accumulation_steps,
         learning_rate=config.learning_rate,
-        warmup_steps=_warmup_steps,
+        warmup_steps=warmup_steps,
         bf16=bf16_ok,
         fp16=not bf16_ok,
         gradient_checkpointing=True,
@@ -273,7 +282,7 @@ def train(config: TrainConfig) -> Path:
     console.print("[cyan]Training started...[/cyan]")
     try:
         trainer.train()
-    except Exception as e:
+    except (OSError, RuntimeError, ValueError) as e:
         raise AftError("QLoRA training failed.") from e
     trainer.save_model(str(adapter_dir))
     processor.save_pretrained(str(adapter_dir))
@@ -281,12 +290,13 @@ def train(config: TrainConfig) -> Path:
     return adapter_dir
 
 
-def _warn_if_merge_wont_fit(hf_config: Any, base_model: str) -> None:
+def _warn_if_merge_wont_fit(
+    model: torch.nn.Module, hf_config: Any, base_model: str
+) -> None:
+    """Warn when a CPU merge needs more RAM than the host has."""
     from aft.recommend import detect_system_ram_mib
 
-    num_params = getattr(hf_config, "num_parameters", None)
-    if not num_params:
-        return
+    num_params = sum(p.numel() for p in model.parameters())
     dtype = resolve_dtype(hf_config)
     needed_gib = checkpoint_size_gib(num_params, dtype_bytes(dtype))
     ram_mib = detect_system_ram_mib()
@@ -321,13 +331,12 @@ def merge_adapter(
     hf_token = _hf_token()
     output.mkdir(parents=True, exist_ok=True)
     console.print(f"[cyan]Loading base model on CPU for merge: {base_model}[/cyan]")
-    hf_config, multimodal, processor, _ = load_model_inputs(
+    hf_config, _, processor, _ = load_model_inputs(
         base_model,
         trust_remote_code=trust_remote_code,
         token=hf_token,
         revision=revision,
     )
-    _warn_if_merge_wont_fit(hf_config, base_model)
     model_dtype = resolve_dtype(hf_config)
     auto_cls = auto_model_class(hf_config)
     model = auto_cls.from_pretrained(
@@ -338,11 +347,12 @@ def merge_adapter(
         token=hf_token,
         revision=revision,
     )
+    _warn_if_merge_wont_fit(model, hf_config, base_model)
     console.print("[cyan]Merging LoRA weights...[/cyan]")
     try:
         model = PeftModel.from_pretrained(model, str(adapter_path))
         model = model.merge_and_unload()
-    except Exception as e:
+    except (OSError, RuntimeError, ValueError) as e:
         raise AftError(f"LoRA merge failed. Adapter: {adapter_path}") from e
     model.save_pretrained(str(output), safe_serialization=True)
     processor.save_pretrained(str(output))
@@ -385,10 +395,13 @@ def quantize(
     # breaks once cwd moves.
     model_path = Path(model_path).resolve()
     output = Path(output).resolve()
-    from aft.quantize import _HF_CALIBRATION_DATASETS
-
-    if config.calibration_dataset not in _HF_CALIBRATION_DATASETS:
-        config.calibration_dataset = str(Path(config.calibration_dataset).resolve())
+    calibration_source = config.calibration_dataset
+    if not is_calibration_alias(calibration_source):
+        calibration_path = Path(calibration_source)
+        if calibration_path.exists():
+            config = replace(
+                config, calibration_dataset=str(calibration_path.resolve())
+            )
     is_fp8, quant_label, vllm_quant_arg = validate_quant_config(config)
     if is_fp8:
         _patch_fp8_device_validation()
@@ -396,37 +409,32 @@ def quantize(
     try:
         with tempfile.TemporaryDirectory(prefix="gptq_") as tmp_dir:
             os.chdir(tmp_dir)
-            hf_token = token or _hf_token()
+            hf_token = token if token is not None else _hf_token()
             output.mkdir(parents=True, exist_ok=True)
             model, processor, _hf_config, calibration = load_model_for_quantization(
                 model_path, config, is_fp8=is_fp8, hf_token=hf_token
             )
             materialize_meta_params(model, model_path)
-            gptq_model = getattr(model, "gptq_model", None)
-            if gptq_model is not None:
-                gptq_model.layer_modules_strict = False
-            else:
-                logger.warning(
-                    "Model has no gptq_model attribute;"
-                    " cannot relax layer_modules_strict."
-                )
+            # Relax gptqmodel's strict module matching so unrecognised layers
+            # can be reported from real coverage instead of aborting the load.
+            model.layer_modules_strict = False
             extra_info = f"(group_size={config.group_size})" if not is_fp8 else ""
             console.print(f"[cyan]Quantizing → {quant_label} {extra_info}...[/cyan]")
             try:
                 model.quantize(calibration)
-            except Exception as e:
+            except (OSError, RuntimeError, ValueError) as e:
                 raise AftError(f"{quant_label} quantization failed.") from e
             report_layer_coverage(model, strict=config.strict_layer_coverage)
-            save_quantized_artifact(
-                model,
-                processor,
-                output,
-                model_path,
-                config,
+            QuantizedArtifact(
+                model=model,
+                processor=processor,
+                output=output,
+                model_path=model_path,
+                config=config,
                 quant_label=quant_label,
                 vllm_quant_arg=vllm_quant_arg,
                 n_calibration_samples=len(calibration),
-            )
+            ).save()
             return output
     finally:
         os.chdir(prev_cwd)
@@ -442,7 +450,7 @@ def push_to_hub(
     """Push a quantized model directory to HuggingFace Hub."""
     from huggingface_hub import HfApi
 
-    resolved_token = token or _hf_token()
+    resolved_token = token if token is not None else _hf_token()
     api = HfApi(token=resolved_token)
     console.print(f"[cyan]Creating/verifying repo: {repo_id}[/cyan]")
     api.create_repo(repo_id=repo_id, private=private, exist_ok=True, repo_type="model")

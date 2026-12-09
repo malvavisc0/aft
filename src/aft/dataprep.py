@@ -27,7 +27,7 @@ IGNORE_INDEX: int = -100
 _TEXT_ROLES: frozenset[str] = frozenset({"system", "user", "tool"})
 
 
-def _coerce_content(value) -> str:
+def _coerce_content(value: object) -> str:
     """Flatten a message ``content`` field to a string."""
     if isinstance(value, str):
         return value
@@ -46,7 +46,7 @@ def _coerce_content(value) -> str:
     return str(value)
 
 
-def _coerce_arguments(arguments) -> dict[str, Any]:
+def _coerce_arguments(arguments: object) -> dict[str, Any]:
     """Return ``tool_calls[*].function.arguments`` as a dict.
 
     The template iterates ``arguments.items()`` to render ``<parameter=>``
@@ -75,9 +75,11 @@ def _coerce_arguments(arguments) -> dict[str, Any]:
     )
 
 
-def _normalize_tool_calls(tool_calls):
+def _normalize_tool_calls(tool_calls: object) -> list[dict[str, Any]]:
     """Canonicalize a message's ``tool_calls`` list."""
-    normalized = []
+    if not isinstance(tool_calls, list):
+        raise AftError(f"tool_calls must be a list; got {type(tool_calls).__name__}.")
+    normalized: list[dict[str, Any]] = []
     for call in tool_calls:
         if not isinstance(call, dict):
             raise AftError(f"tool_calls entry is not a dict: {call!r}")
@@ -119,7 +121,7 @@ def normalize_message(message: dict[str, Any]) -> dict[str, Any]:
         raise AftError(f"Unrecognized message role: {role!r}")
     normalized: dict[str, Any] = {"role": role}
     if "content" in message:
-        normalized["content"] = _coerce_content(message.get("content"))
+        normalized["content"] = _coerce_content(message["content"])
     if role == "assistant":
         normalized.update(_assistant_fields(message))
     if role == "tool" and message.get("tool_call_id") is not None:
@@ -127,7 +129,7 @@ def normalize_message(message: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
-def _validate_tools(tools) -> list[dict[str, Any]]:
+def _validate_tools(tools: object) -> list[dict[str, Any]]:
     """Validate a row's ``tools`` list (passed to the template via ``tools=``)."""
     if tools is None:
         return []
@@ -139,14 +141,14 @@ def _validate_tools(tools) -> list[dict[str, Any]]:
     return tools
 
 
-def _loads_if_str(value: Any) -> Any:
+def _loads_if_str(value: object) -> Any:
     """Parse a JSON-encoded column value; pass through anything else."""
     if isinstance(value, str):
         return json.loads(value)
     return value
 
 
-def stack_messages(dataset) -> Any:
+def stack_messages(dataset: Any) -> Any:
     """Return a dataset of normalized rows as JSON strings.
 
     Columns ``messages`` and ``tools`` are stored **JSON-encoded**: message
@@ -179,10 +181,10 @@ def stack_messages(dataset) -> Any:
 
 
 def _assistant_spans(
-    tokenizer,
+    tokenizer: Any,
     messages: list[dict[str, Any]],
     *,
-    tools,
+    tools: Any,
     chat_template: str,
     enable_thinking: bool,
     reasoning_effort: str,
@@ -220,7 +222,7 @@ def _assistant_spans(
 
 
 def tokenize_with_template(
-    tokenizer,
+    tokenizer: Any,
     messages: list[dict[str, Any]],
     tools=None,
     *,
@@ -271,8 +273,8 @@ def tokenize_with_template(
 
 
 def tokenize_dataset(
-    dataset,
-    tokenizer,
+    dataset: Any,
+    tokenizer: Any,
     *,
     max_seq_len: int,
     mask_strategy: str,

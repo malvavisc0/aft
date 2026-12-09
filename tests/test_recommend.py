@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from aft.config import ModelInfo
+from aft.errors import AftError
 from aft.recommend import detect_system_ram_mib, fetch_model_info, recommend
 
 # ── detect_system_ram_mib ──────────────────────────────────────────────────
@@ -44,6 +45,8 @@ class TestFetchModelInfo:
     def test_from_safetensors(self) -> None:
         mock_info = MagicMock()
         mock_info.safetensors.total = 7_000_000_000
+        mock_info.safetensors.parameters = {"BF16": 7_000_000_000}
+        mock_info.sha = "abc123"
         mock_info.config = {
             "architectures": ["LlamaForCausalLM"],
             "model_type": "llama",
@@ -59,40 +62,34 @@ class TestFetchModelInfo:
         assert info.model_type == "llama"
         assert info.hidden_size == 4096
         assert info.num_layers == 32
+        assert info.dtype_bytes == 2
+        assert info.revision == "abc123"
 
-    def test_regex_fallback_when_no_safetensors(self) -> None:
-        """When safetensors is missing, falls through to regex on repo name."""
+    def test_missing_safetensors_raises(self) -> None:
+        """No fabricated parameter counts from the repo name."""
         mock_info = MagicMock()
         mock_info.safetensors = None
-        mock_info.config = None
         mock_api = MagicMock()
         mock_api.model_info.return_value = mock_info
 
-        with patch("huggingface_hub.HfApi", return_value=mock_api):
-            info = fetch_model_info("Qwen/Qwen2.5-7B")
-        # Falls through to regex: "7B" in repo name
-        assert info.params_b == 7.0
+        with (
+            patch("huggingface_hub.HfApi", return_value=mock_api),
+            pytest.raises(AftError, match="safetensors"),
+        ):
+            fetch_model_info("Qwen/Qwen2.5-7B")
 
-    def test_from_repo_name_regex(self) -> None:
+    def test_missing_config_raises(self) -> None:
         mock_info = MagicMock()
-        mock_info.safetensors = None
+        mock_info.safetensors.total = 7_000_000_000
+        mock_info.safetensors.parameters = {"BF16": 7_000_000_000}
         mock_info.config = None
         mock_api = MagicMock()
         mock_api.model_info.return_value = mock_info
-        with patch("huggingface_hub.HfApi", return_value=mock_api):
-            info = fetch_model_info("my-org/SomeModel-13B-chat")
-        assert info.params_b == 13.0
-
-    def test_unknown_model(self) -> None:
-        mock_info = MagicMock()
-        mock_info.safetensors = None
-        mock_info.config = None
-        mock_api = MagicMock()
-        mock_api.model_info.return_value = mock_info
-        with patch("huggingface_hub.HfApi", return_value=mock_api):
-            info = fetch_model_info("org/unknown-model")
-        assert info.params_b == 0.0
-        assert info.model_type == "unknown"
+        with (
+            patch("huggingface_hub.HfApi", return_value=mock_api),
+            pytest.raises(AftError, match="config"),
+        ):
+            fetch_model_info("org/unknown-model")
 
 
 # ── recommend ──────────────────────────────────────────────────────────────
@@ -105,6 +102,7 @@ class TestRecommend:
             params_b=params_b,
             model_type="llama",
             architectures=["LlamaForCausalLM"],
+            dtype_bytes=2,
         )
 
     def test_small_model_8gb(self) -> None:

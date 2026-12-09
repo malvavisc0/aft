@@ -1,12 +1,49 @@
 """Hardware detection and QLoRA parameter recommendation."""
 
 import math
-import re
-from typing import Any
-
-from loguru import logger
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, cast
 
 from aft.config import LORA_ALPHA_MULTIPLIER, ModelInfo, Recommendation
+from aft.errors import AftError
+
+
+@dataclass(frozen=True)
+class GpuInfo:
+    """One CUDA device visible to torch."""
+
+    name: str
+    vram_mib: int
+
+
+@dataclass(frozen=True)
+class HardwareInfo:
+    """Detected training hardware."""
+
+    gpus: list[GpuInfo]
+    total_vram_mib: int
+    ram_mib: int | None
+    bf16_supported: bool
+
+
+def detect_hardware() -> HardwareInfo:
+    """Detect CUDA devices, system RAM, and BF16 support."""
+    import torch
+
+    gpus: list[GpuInfo] = []
+    if torch.cuda.is_available():
+        for i in range(torch.cuda.device_count()):
+            name = torch.cuda.get_device_name(i)
+            mem = torch.cuda.get_device_properties(i).total_memory // (1024 * 1024)
+            gpus.append(GpuInfo(name=name, vram_mib=int(mem)))
+    bf16 = torch.cuda.is_bf16_supported() if torch.cuda.is_available() else False
+    return HardwareInfo(
+        gpus=gpus,
+        total_vram_mib=sum(g.vram_mib for g in gpus),
+        ram_mib=detect_system_ram_mib(),
+        bf16_supported=bf16,
+    )
 
 
 def detect_system_ram_mib() -> int | None:
@@ -27,13 +64,23 @@ def detect_system_ram_mib() -> int | None:
     return None
 
 
-#: Bytes per parameter for the dtype names HF reports in ``config.dtype``.
+#: Bytes per parameter for the dtype names safetensors reports.
 _DTYPE_BYTES: dict[str, int] = {
-    "float32": 4,
-    "float16": 2,
-    "bfloat16": 2,
-    "float8_e4m3fn": 1,
-    "int8": 1,
+    "F64": 8,
+    "F32": 4,
+    "F16": 2,
+    "BF16": 2,
+    "F8_E4M3": 1,
+    "F8_E5M2": 1,
+    "I64": 8,
+    "I32": 4,
+    "I16": 2,
+    "I8": 1,
+    "U8": 1,
+    "U16": 2,
+    "U32": 4,
+    "U64": 8,
+    "BOOL": 1,
 }
 
 
@@ -46,19 +93,28 @@ def checkpoint_size_gib(params: float, dtype_bytes: int) -> float:
     return params * dtype_bytes / 1024**3
 
 
-def _config_get(config: dict[str, Any], key: str, default: Any = None) -> Any:
+def _config_get(config: Mapping[str, Any], key: str) -> Any:
     """Read ``key`` from a HF config, falling back to a nested ``text_config``.
 
     Multimodal models (e.g. ``*ForConditionalGeneration``) put the language
     model hyper-parameters under ``text_config`` rather than at the top level.
     """
-    if not config:
-        return default
     if key in config and config[key] is not None:
         return config[key]
-    text_config = config.get("text_config") or {}
-    value = text_config.get(key)
-    return value if value is not None else default
+    text_config = config.get("text_config")
+    if not isinstance(text_config, dict):
+        return None
+    return text_config.get(key)
+
+
+def _checkpoint_dtype_bytes(parameters: Mapping[str, int], total: int) -> int:
+    """Mean bytes per parameter from the safetensors dtype histogram."""
+    if not parameters:
+        raise AftError("Safetensors metadata has no per-dtype parameter counts.")
+    total_bytes = sum(
+        count * _DTYPE_BYTES[dtype] for dtype, count in parameters.items()
+    )
+    return max(1, round(total_bytes / total))
 
 
 def fetch_model_info(repo_id: str, token: str | None = None) -> ModelInfo:
@@ -73,57 +129,38 @@ def fetch_model_info(repo_id: str, token: str | None = None) -> ModelInfo:
     api = HfApi(token=token)
     info = api.model_info(repo_id)
 
-    # ``safetensors.total`` is a *parameter count*, not a byte count.
-    params_b = 0.0
-    if info.safetensors and info.safetensors.total:
-        params_b = info.safetensors.total / 1e9
+    safetensors = info.safetensors
+    if safetensors is None or not safetensors.total:
+        raise AftError(
+            f"Model {repo_id} has no safetensors metadata, so its parameter"
+            " count and checkpoint dtype cannot be determined."
+        )
+    config = info.config
+    if config is None:
+        raise AftError(f"Model {repo_id} has no config metadata.")
 
-    config = info.config or {}
-    architectures = config.get("architectures", [])
-    model_type = config.get("model_type", "unknown")
-    hidden_size = _config_get(config, "hidden_size")
-    num_layers = _config_get(config, "num_hidden_layers")
-    num_experts = _config_get(config, "num_experts")
-
-    raw_layer_types = _config_get(config, "layer_types") or []
-    # Preserve first-seen order while de-duplicating.
-    layer_types = list(dict.fromkeys(raw_layer_types))
-
-    dtype_name = _config_get(config, "dtype") or _config_get(config, "torch_dtype")
-    dtype_bytes = _DTYPE_BYTES.get(str(dtype_name), 2)
-
-    if params_b == 0.0:
-        # Fallback: parse size from repo name (e.g. "9B", "7b", "70B").
-        # This is a guess — warn so the user knows the count is not from
-        # safetensors metadata and may be wrong (e.g. "2Bit-7B" → "2B").
-        match = re.search(r"(\d+(?:\.\d+)?)[Bb]", repo_id)
-        if match:
-            params_b = float(match.group(1))
-            logger.warning(
-                "Parameter count not in safetensors metadata;"
-                " guessed {:.1f}B from repo name '{}' — this may be"
-                " inaccurate",
-                params_b,
-                repo_id,
-            )
+    raw_architectures = config.get("architectures")
+    architectures: list[str] = (
+        [] if raw_architectures is None else cast(list[str], raw_architectures)
+    )
+    raw_layer_types = cast(list[str] | None, _config_get(config, "layer_types"))
+    layer_types = list(dict.fromkeys(raw_layer_types)) if raw_layer_types else []
 
     return ModelInfo(
         repo_id=repo_id,
-        params_b=params_b,
-        model_type=model_type,
+        params_b=safetensors.total / 1e9,
+        model_type=config["model_type"],
         architectures=architectures,
-        hidden_size=hidden_size,
-        num_layers=num_layers,
+        hidden_size=cast(int | None, _config_get(config, "hidden_size")),
+        num_layers=cast(int | None, _config_get(config, "num_hidden_layers")),
         layer_types=layer_types,
-        num_experts=num_experts,
-        dtype_bytes=dtype_bytes,
-        revision=getattr(info, "sha", None),
+        num_experts=cast(int | None, _config_get(config, "num_experts")),
+        dtype_bytes=_checkpoint_dtype_bytes(safetensors.parameters, safetensors.total),
+        revision=info.sha,
     )
 
 
 #: Data-driven size tiers: (max_params_b, lora_rank, lr, epochs, label).
-#: Replaces a long if/elif chain that repeated the same assign+reasoning
-#: pattern in every branch.
 _TIERS: list[tuple[float, int, float, int, str]] = [
     (3, 8, 2e-4, 3, "Small model (<3B)"),
     (8, 16, 2e-4, 2, "Medium model (3-8B)"),
@@ -180,10 +217,11 @@ def _architecture_reasoning(
 
 def _size_tier(params_b: float) -> tuple[int, float, int, str]:
     """Pick (lora_rank, lr, epochs, label) from the data-driven tiers."""
-    for max_params, lora_rank, lr, epochs, label in _TIERS:
+    for max_params, lora_rank, lr, epochs, label in _TIERS[:-1]:
         if params_b < max_params:
             return lora_rank, lr, epochs, label
-    return _TIERS[-1][1:]  # pragma: no cover - _TIERS ends with inf
+    _, lora_rank, lr, epochs, label = _TIERS[-1]
+    return lora_rank, lr, epochs, label
 
 
 def _seq_len_batch(

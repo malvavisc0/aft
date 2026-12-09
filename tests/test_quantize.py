@@ -17,9 +17,9 @@ from typing import Any
 
 import pytest
 
+from aft.artifact import sanitize_saved_config
 from aft.config import QuantizeConfig
 from aft.errors import AftError
-from aft.quantize import sanitize_saved_config
 
 
 def _write_json(path: Path, data: Any) -> None:
@@ -136,13 +136,11 @@ class TestChatTemplateOverride:
         load_inputs = MagicMock(
             return_value=(MagicMock(), False, MagicMock(), tokenizer)
         )
-        gptq = MagicMock()
-        gptq.GPTQModel.from_pretrained.return_value = MagicMock()
         with (
             patch.object(aq, "load_model_inputs", load_inputs),
             patch.object(aq, "get_calibration_data", return_value=[]),
             patch.object(aq, "resolve_dtype", return_value="bfloat16"),
-            patch.dict("sys.modules", {"gptqmodel": gptq}),
+            patch("gptqmodel.GPTQModel.from_pretrained", return_value=MagicMock()),
         ):
             from aft.quantize import load_model_for_quantization
 

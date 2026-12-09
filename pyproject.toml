@@ -28,6 +28,7 @@ dependencies = [
     "typer",
     "rich",
     "loguru",
+    "langdetect",
 ]
 
 [project.scripts]
@@ -41,10 +42,14 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.dynamic]
-version = {attr = "aft.__version__"}
+version = {attr = "aft.version.__version__"}
 
 [tool.uv]
 no-build-isolation-package = ["gptqmodel"]
+
+[tool.basedpyright]
+typeCheckingMode = "standard"
+extraPaths = ["scripts"]
 
 [tool.ruff]
 line-length = 88
@@ -67,3 +72,6 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--tb=short -q"
+
+[tool.vulture]
+ignore_names = ["return_length", "padding_side", "layer_modules_strict"]

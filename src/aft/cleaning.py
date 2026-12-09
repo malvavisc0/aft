@@ -2,13 +2,16 @@
 
 import hashlib
 import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, Protocol
 
+from langdetect import detect as detect_lang
+from langdetect.lang_detect_exception import LangDetectException
 from loguru import logger
 
 from aft.errors import AftError
 from aft.ui import console
-
-# ── Dataset row normalization ──────────────────────────────────────────────
 
 #: Flat text field names tried in order when no preferred field is given.
 #: Different corpora expose their content under different keys (web text →
@@ -31,7 +34,40 @@ _MESSAGE_ROLE_CONTENT_KEYS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _block_text(block) -> str:
+class CleanableDataset(Protocol):
+    """The subset of the HuggingFace ``Dataset`` surface cleaning requires."""
+
+    def __len__(self) -> int: ...
+
+    def map(
+        self, function: Callable[[dict[str, Any]], dict[str, Any]]
+    ) -> "CleanableDataset": ...
+
+    def filter(
+        self, function: Callable[[dict[str, Any]], bool]
+    ) -> "CleanableDataset": ...
+
+
+class LengthTokenizer(Protocol):
+    """Tokenizer surface used for token-count filtering."""
+
+    def __call__(
+        self, text: str, *, return_length: bool = False
+    ) -> Mapping[str, list[int]]: ...
+
+
+@dataclass
+class CleanOptions:
+    """Cleaning steps applied in order by :func:`clean_dataset`."""
+
+    dedup: bool = False
+    min_tokens: int = 10
+    max_tokens: int = 2048
+    languages: list[str] | None = None
+    max_special_ratio: float = 0.3
+
+
+def _block_text(block: object) -> str:
     """Text from a single content block (dict or bare string)."""
     if isinstance(block, str):
         return block
@@ -40,7 +76,7 @@ def _block_text(block) -> str:
     return ""
 
 
-def _message_text(content) -> str:
+def _message_text(content: object) -> str:
     """Extract text from a message ``content`` field.
 
     ``content`` may be a plain string or a list of content blocks (OpenAI
@@ -53,7 +89,7 @@ def _message_text(content) -> str:
     return str(content) if content is not None else ""
 
 
-def _flatten_messages(msgs) -> str | None:
+def _flatten_messages(msgs: object) -> str | None:
     """Join a list of message dicts into a single ``"role: text"`` string."""
     if not isinstance(msgs, list) or not msgs:
         return None
@@ -70,7 +106,9 @@ def _flatten_messages(msgs) -> str | None:
     return "\n".join(parts) if parts else None
 
 
-def flatten_row_to_text(row: dict, preferred_field: str | None = None) -> str | None:
+def flatten_row_to_text(
+    row: Mapping[str, Any], preferred_field: str | None = None
+) -> str | None:
     """Normalize a dataset row into a single text string, or ``None``.
 
     Handles flat text columns and conversational message-list columns so the
@@ -133,56 +171,26 @@ def resolve_dataset_split(
     """
     import datasets as hf_datasets
 
-    try:
-        splits = hf_datasets.get_dataset_split_names(repo_id, token=token)
-    except (OSError, ValueError):
-        # Can't enumerate (offline, gated, network) — let load_dataset raise
-        # the real, actionable error rather than guessing here.
-        return preferred
+    splits = hf_datasets.get_dataset_split_names(repo_id, token=token)
+    if not splits:
+        raise AftError(f"Dataset {repo_id} exposes no splits.")
     if preferred in splits:
         return preferred
-    if splits:
-        logger.info(
-            "Split '{}' not found in {}; using '{}'", preferred, repo_id, splits[0]
-        )
-        return splits[0]
-    return preferred
-
-
-# ── Cleaning pipeline ──────────────────────────────────────────────────────
+    logger.info("Split '{}' not found in {}; using '{}'", preferred, repo_id, splits[0])
+    return splits[0]
 
 
 def clean_dataset(
-    dataset,
-    tokenizer,
-    dedup: bool = False,
-    min_tokens: int = 10,
-    max_tokens: int = 2048,
-    languages: list[str] | None = None,
-    max_special_ratio: float = 0.3,
-):
+    dataset: CleanableDataset, tokenizer: LengthTokenizer, options: CleanOptions
+) -> CleanableDataset:
     """Apply cleaning steps to a HuggingFace dataset.
 
     Steps applied in order: whitespace cleanup → special char filter →
     length filter → language filter → deduplication.
-
-    Args:
-        dataset: A HF ``Dataset`` with a ``text`` column.
-        tokenizer: Model tokenizer for token-count filtering.
-        dedup: Remove exact duplicate texts.
-        min_tokens: Minimum token count (shorter samples dropped).
-        max_tokens: Maximum token count (longer samples dropped).
-        languages: If set, keep only samples in these language codes.
-        max_special_ratio: Drop samples where non-alphanumeric characters
-            exceed this fraction of total length.
-
-    Returns:
-        Cleaned dataset.
     """
     n_start = len(dataset)
 
-    # ── 1. Whitespace normalization ────────────────────────────────────
-    def _clean_whitespace(example: dict) -> dict:
+    def _clean_whitespace(example: dict[str, Any]) -> dict[str, Any]:
         text = example["text"]
         text = re.sub(r"\n{3,}", "\n\n", text)
         text = re.sub(r"[ \t]+$", "", text, flags=re.MULTILINE)
@@ -191,14 +199,13 @@ def clean_dataset(
 
     dataset = dataset.map(_clean_whitespace)
 
-    # ── 2. Special character ratio filter ──────────────────────────────
-    def _special_char_ok(example: dict) -> bool:
+    def _special_char_ok(example: dict[str, Any]) -> bool:
         text = example["text"]
         if not text:
             return False
         alpha = sum(1 for c in text if c.isalnum() or c.isspace())
         ratio = 1.0 - (alpha / len(text))
-        return ratio <= max_special_ratio
+        return ratio <= options.max_special_ratio
 
     n_before = len(dataset)
     dataset = dataset.filter(_special_char_ok)
@@ -208,13 +215,9 @@ def clean_dataset(
             n_before - len(dataset),
         )
 
-    # ── 3. Token length filter ─────────────────────────────────────────
-    def _token_length_ok(example: dict) -> bool:
+    def _token_length_ok(example: dict[str, Any]) -> bool:
         ids = tokenizer(example["text"], return_length=True)
-        # ``ids["length"]`` may be a list, numpy array, or tensor depending
-        # on the tokenizer backend. Coerce via int() to handle all cases.
-        length = int(ids["length"][0])
-        return min_tokens <= length <= max_tokens
+        return options.min_tokens <= ids["length"][0] <= options.max_tokens
 
     n_before = len(dataset)
     dataset = dataset.filter(_token_length_ok)
@@ -222,30 +225,17 @@ def clean_dataset(
         logger.debug(
             "Cleaning: dropped {} samples outside token range [{}, {}]",
             n_before - len(dataset),
-            min_tokens,
-            max_tokens,
+            options.min_tokens,
+            options.max_tokens,
         )
 
-    # ── 4. Language filter (optional) ──────────────────────────────────
-    if languages:
-        try:
-            from langdetect import detect as detect_lang
-            from langdetect.lang_detect_exception import (
-                LangDetectException,
-            )
-        except ImportError:
-            raise AftError(
-                "Language filtering requested (--languages) but"
-                " `langdetect` is not installed.\n"
-                "  Install it with: pip install langdetect\n"
-                "  Or remove --languages to skip language filtering."
-            ) from None
+    if options.languages:
+        languages = options.languages
 
-        def _lang_ok(example: dict) -> bool:
+        def _lang_ok(example: dict[str, Any]) -> bool:
             try:
                 return detect_lang(example["text"]) in languages
             except LangDetectException:
-                # "Can't detect language" — drop the sample.
                 return False
 
         n_before = len(dataset)
@@ -257,11 +247,10 @@ def clean_dataset(
                 ",".join(languages),
             )
 
-    # ── 5. Deduplication ──────────────────────────────────────────────
-    if dedup:
+    if options.dedup:
         seen: set[str] = set()
 
-        def _not_dup(example: dict) -> bool:
+        def _not_dup(example: dict[str, Any]) -> bool:
             h = hashlib.sha256(example["text"].encode()).hexdigest()
             if h in seen:
                 return False

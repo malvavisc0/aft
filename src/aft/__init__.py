@@ -1,8 +1,9 @@
 """Aria Finetune — standalone fine-tuning and GPTQ quantization CLI."""
 
-__version__ = "0.1.0"
-
 from aft.cli import app
+from aft.version import __version__
+
+__all__ = ["__version__", "app", "main"]
 
 
 def main() -> None:

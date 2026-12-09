@@ -16,8 +16,8 @@ class TrainConfig:
     """
 
     base_model: str
-    datasets: list[str] = field(default_factory=list)
-    run_name: str = ""
+    datasets: list[str]
+    run_name: str
     output_dir: str | None = None
     lora_rank: int = 32
     lora_alpha: int = 64
@@ -29,7 +29,7 @@ class TrainConfig:
     learning_rate: float = 2e-4
     warmup_ratio: float = 0.03
     max_samples: int | None = None
-    max_memory: dict | None = None
+    max_memory: dict[str, str] | None = None
     # Dataset cleaning
     clean: bool = False
     dedup: bool = False
@@ -91,14 +91,14 @@ class ModelInfo:
     params_b: float
     model_type: str
     architectures: list[str]
+    #: Bytes per parameter of the checkpoint dtype (for size estimates).
+    dtype_bytes: int
     hidden_size: int | None = None
     num_layers: int | None = None
     #: Distinct values from ``layer_types`` (hybrid attention models).
     layer_types: list[str] = field(default_factory=list)
     #: Number of MoE experts, when the model is sparse.
     num_experts: int | None = None
-    #: Bytes per parameter of the checkpoint dtype (for size estimates).
-    dtype_bytes: int = 2
     #: Resolved commit SHA of the fetched revision.
     revision: str | None = None
 
@@ -114,5 +114,5 @@ class Recommendation:
     gradient_accumulation_steps: int
     learning_rate: float
     epochs: int
-    max_memory: dict | None
+    max_memory: dict[str, str] | None
     reasoning: list[str]

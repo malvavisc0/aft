@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
 
 from aft.cleaning import (
-    AftError,
+    CleanOptions,
     clean_dataset,
     flatten_row_to_text,
     parse_dataset_spec,
@@ -16,87 +17,102 @@ from aft.cleaning import (
 from tests.conftest import FakeDataset, FakeTokenizer, make_fake_dataset
 
 
+def _clean(ds: FakeDataset, tokenizer: FakeTokenizer, **options: Any) -> FakeDataset:
+    return cast(FakeDataset, clean_dataset(ds, tokenizer, CleanOptions(**options)))
+
+
 class TestWhitespaceNormalization:
     def test_trailing_spaces_removed(self) -> None:
         ds = make_fake_dataset(["hello world   ", "test\n\n\n\nend"])
-        tokenizer = FakeTokenizer()
-        result = clean_dataset(ds, tokenizer, min_tokens=1)
+        result = _clean(ds, FakeTokenizer(), min_tokens=1)
         texts = result["text"]
         assert texts[0] == "hello world"
         assert "\n\n\n" not in texts[1]
 
     def test_triple_newlines_collapsed(self) -> None:
-        ds = make_fake_dataset(["a\n\n\n\n\n\nb"])
-        tokenizer = FakeTokenizer()
-        result = clean_dataset(ds, tokenizer, min_tokens=1)
+        result = _clean(
+            make_fake_dataset(["a\n\n\n\n\n\nb"]), FakeTokenizer(), min_tokens=1
+        )
         assert result["text"][0] == "a\n\nb"
 
     def test_leading_trailing_whitespace_stripped(self) -> None:
-        ds = make_fake_dataset(["  hello  "])
-        tokenizer = FakeTokenizer()
-        result = clean_dataset(ds, tokenizer, min_tokens=1)
+        result = _clean(make_fake_dataset(["  hello  "]), FakeTokenizer(), min_tokens=1)
         assert result["text"][0] == "hello"
 
     def test_trailing_tabs_removed(self) -> None:
-        ds = make_fake_dataset(["hello\t\t"])
-        tokenizer = FakeTokenizer()
-        result = clean_dataset(ds, tokenizer, min_tokens=1)
+        result = _clean(make_fake_dataset(["hello\t\t"]), FakeTokenizer(), min_tokens=1)
         assert result["text"][0] == "hello"
 
 
 class TestSpecialCharFilter:
     def test_normal_text_passes(self) -> None:
-        ds = make_fake_dataset(["This is a normal sentence with words."])
-        tokenizer = FakeTokenizer()
-        result = clean_dataset(ds, tokenizer, max_special_ratio=0.3, min_tokens=1)
+        result = _clean(
+            make_fake_dataset(["This is a normal sentence with words."]),
+            FakeTokenizer(),
+            max_special_ratio=0.3,
+            min_tokens=1,
+        )
         assert len(result) == 1
 
     def test_high_special_ratio_dropped(self) -> None:
-        ds = make_fake_dataset(["!@#$%^&*()_+!!!"])
-        tokenizer = FakeTokenizer()
-        result = clean_dataset(ds, tokenizer, max_special_ratio=0.3, min_tokens=1)
+        result = _clean(
+            make_fake_dataset(["!@#$%^&*()_+!!!"]),
+            FakeTokenizer(),
+            max_special_ratio=0.3,
+            min_tokens=1,
+        )
         assert len(result) == 0
 
     def test_empty_text_dropped(self) -> None:
-        ds = make_fake_dataset([""])
-        tokenizer = FakeTokenizer()
-        result = clean_dataset(ds, tokenizer, min_tokens=1)
+        result = _clean(make_fake_dataset([""]), FakeTokenizer(), min_tokens=1)
         assert len(result) == 0
 
     def test_mixed_text_filtered_correctly(self) -> None:
-        # 50% special chars
-        ds = make_fake_dataset(["ab!@#$%"])
-        tokenizer = FakeTokenizer()
-        # Special ratio = 5/7 ≈ 0.71 > 0.3 → dropped
-        result = clean_dataset(ds, tokenizer, max_special_ratio=0.3, min_tokens=1)
+        # 50% special chars: 5/7 ≈ 0.71 > 0.3 → dropped
+        result = _clean(
+            make_fake_dataset(["ab!@#$%"]),
+            FakeTokenizer(),
+            max_special_ratio=0.3,
+            min_tokens=1,
+        )
         assert len(result) == 0
 
 
 class TestTokenLengthFilter:
     def test_within_bounds_kept(self) -> None:
-        ds = make_fake_dataset(["hello world"])
-        tokenizer = FakeTokenizer(tokens_per_char=1)
-        result = clean_dataset(ds, tokenizer, min_tokens=1, max_tokens=100)
+        result = _clean(
+            make_fake_dataset(["hello world"]),
+            FakeTokenizer(tokens_per_char=1),
+            min_tokens=1,
+            max_tokens=100,
+        )
         assert len(result) == 1
 
     def test_too_short_dropped(self) -> None:
-        ds = make_fake_dataset(["hi"])
-        tokenizer = FakeTokenizer(tokens_per_char=1)
-        # "hi" → 2 tokens, min_tokens=10 → dropped
-        result = clean_dataset(ds, tokenizer, min_tokens=10, max_tokens=100)
+        result = _clean(
+            make_fake_dataset(["hi"]),
+            FakeTokenizer(tokens_per_char=1),
+            min_tokens=10,
+            max_tokens=100,
+        )
         assert len(result) == 0
 
     def test_too_long_dropped(self) -> None:
-        ds = make_fake_dataset(["a" * 200])
-        tokenizer = FakeTokenizer(tokens_per_char=1)
-        # 200 tokens, max_tokens=50 → dropped
-        result = clean_dataset(ds, tokenizer, min_tokens=1, max_tokens=50)
+        result = _clean(
+            make_fake_dataset(["a" * 200]),
+            FakeTokenizer(tokens_per_char=1),
+            min_tokens=1,
+            max_tokens=50,
+        )
         assert len(result) == 0
 
     def test_boundary_exact_match(self) -> None:
-        ds = make_fake_dataset(["a" * 10])
-        tokenizer = FakeTokenizer(tokens_per_char=1)
-        result = clean_dataset(ds, tokenizer, min_tokens=10, max_tokens=10)
+        result = _clean(
+            make_fake_dataset(["a" * 10]),
+            FakeTokenizer(tokens_per_char=1),
+            min_tokens=10,
+            max_tokens=10,
+        )
         assert len(result) == 1
 
 
@@ -107,17 +123,16 @@ class TestDeduplication:
             "hello world test extra",
             "another text here ok",
         ]
-        ds = make_fake_dataset(texts)
-        tokenizer = FakeTokenizer()
-        result = clean_dataset(ds, tokenizer, dedup=True, min_tokens=1)
+        result = _clean(
+            make_fake_dataset(texts), FakeTokenizer(), dedup=True, min_tokens=1
+        )
         assert len(result) == 2
         assert result["text"][0] == "hello world test extra"
         assert result["text"][1] == "another text here ok"
 
     def test_all_unique_kept(self) -> None:
         ds = make_fake_dataset(["alpha text one", "beta text two", "gamma text three"])
-        tokenizer = FakeTokenizer()
-        result = clean_dataset(ds, tokenizer, dedup=True, min_tokens=1)
+        result = _clean(ds, FakeTokenizer(), dedup=True, min_tokens=1)
         assert len(result) == 3
 
     def test_dedup_deterministic(self) -> None:
@@ -126,50 +141,36 @@ class TestDeduplication:
         ds1 = make_fake_dataset(texts)
         ds2 = make_fake_dataset(texts)
         tokenizer = FakeTokenizer()
-        r1 = clean_dataset(ds1, tokenizer, dedup=True, min_tokens=1)
-        r2 = clean_dataset(ds2, tokenizer, dedup=True, min_tokens=1)
+        r1 = _clean(ds1, tokenizer, dedup=True, min_tokens=1)
+        r2 = _clean(ds2, tokenizer, dedup=True, min_tokens=1)
         assert r1["text"] == r2["text"]
 
     def test_dedup_disabled(self) -> None:
         ds = make_fake_dataset(["hello world test ok", "hello world test ok"])
-        tokenizer = FakeTokenizer()
-        result = clean_dataset(ds, tokenizer, dedup=False, min_tokens=1)
+        result = _clean(ds, FakeTokenizer(), dedup=False, min_tokens=1)
         assert len(result) == 2
 
 
 class TestLanguageFilter:
-    def test_language_filter_raises_when_not_installed(self) -> None:
-        """When langdetect is not installed, requesting language filtering
-        should raise, not silently skip the filter."""
-        import builtins
+    def test_english_kept(self) -> None:
+        ds = make_fake_dataset(["This is an English sentence with several words."])
+        result = _clean(ds, FakeTokenizer(), languages=["en"], min_tokens=1)
+        assert len(result) == 1
 
-        ds = make_fake_dataset(["hello world test data"])
-        tokenizer = FakeTokenizer()
-        real_import = builtins.__import__
-
-        def mock_import(name: str, *args: object, **kwargs: object) -> object:
-            if name == "langdetect":
-                raise ImportError("No module named 'langdetect'")
-            return real_import(name, *args, **kwargs)  # type: ignore[no-any-return]
-
-        with (
-            patch.object(builtins, "__import__", side_effect=mock_import),
-            pytest.raises(AftError, match="langdetect"),
-        ):
-            clean_dataset(ds, tokenizer, languages=["en"], min_tokens=1)
+    def test_non_matching_language_dropped(self) -> None:
+        ds = make_fake_dataset(["This is an English sentence with several words."])
+        result = _clean(ds, FakeTokenizer(), languages=["fr"], min_tokens=1)
+        assert len(result) == 0
 
 
 class TestCleanDatasetEdgeCases:
     def test_no_changes_needed(self) -> None:
         ds = make_fake_dataset(["Hello world, this is fine and long enough text."])
-        tokenizer = FakeTokenizer()
-        result = clean_dataset(ds, tokenizer, min_tokens=1)
+        result = _clean(ds, FakeTokenizer(), min_tokens=1)
         assert len(result) == 1
 
     def test_empty_dataset(self) -> None:
-        ds = FakeDataset([])
-        tokenizer = FakeTokenizer()
-        result = clean_dataset(ds, tokenizer)
+        result = clean_dataset(FakeDataset([]), FakeTokenizer(), CleanOptions())
         assert len(result) == 0
 
     def test_multiple_cleaning_steps_combined(self) -> None:
@@ -181,9 +182,12 @@ class TestCleanDatasetEdgeCases:
                 "Hello world this is a test sentence.",  # duplicate
             ]
         )
-        tokenizer = FakeTokenizer(tokens_per_char=1)
-        result = clean_dataset(
-            ds, tokenizer, dedup=True, min_tokens=10, max_special_ratio=0.3
+        result = _clean(
+            ds,
+            FakeTokenizer(tokens_per_char=1),
+            dedup=True,
+            min_tokens=10,
+            max_special_ratio=0.3,
         )
         assert len(result) == 1
         assert result["text"][0] == "Hello world this is a test sentence."
@@ -211,6 +215,7 @@ class TestFlattenRowToText:
             ],
         }
         out = flatten_row_to_text(row)
+        assert out is not None
         assert "user: hello" in out
         assert "assistant: hi there" in out
 
@@ -231,7 +236,9 @@ class TestFlattenRowToText:
             ]
         }
         out = flatten_row_to_text(row)
-        assert "human: q" in out and "gpt: a" in out
+        assert out is not None
+        assert "human: q" in out
+        assert "gpt: a" in out
 
     def test_content_as_block_list(self) -> None:
         """OpenAI multi-part content blocks are joined."""
@@ -288,8 +295,12 @@ class TestResolveDatasetSplit:
                 == "interactive_agent"
             )
 
-    def test_returns_preferred_when_enumeration_fails(self) -> None:
-        with patch(
-            "datasets.get_dataset_split_names", side_effect=ConnectionError("offline")
+    def test_enumeration_failure_propagates(self) -> None:
+        with (
+            patch(
+                "datasets.get_dataset_split_names",
+                side_effect=ConnectionError("offline"),
+            ),
+            pytest.raises(ConnectionError),
         ):
-            assert resolve_dataset_split("org/repo", "train") == "train"
+            resolve_dataset_split("org/repo", "train")

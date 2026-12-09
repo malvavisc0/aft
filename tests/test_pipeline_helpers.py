@@ -16,13 +16,9 @@ import pytest
 import torch
 
 from aft.errors import AftError
-from aft.model_utils import (
-    discover_lora_targets,
-    is_multimodal,
-    materialize_meta_params,
-    resolve_dtype,
-    shards_for,
-)
+from aft.meta_tensors import materialize_meta_params, shards_for
+from aft.model_loading import is_multimodal, resolve_dtype
+from aft.model_utils import discover_lora_targets
 from aft.quantize import report_layer_coverage
 
 

@@ -7,18 +7,21 @@ from aft.config import ModelInfo, QuantizeConfig, Recommendation, TrainConfig
 
 class TestTrainConfigDefaults:
     def test_required_fields(self) -> None:
-        cfg = TrainConfig(base_model="meta-llama/Llama-2-7b")
+        cfg = TrainConfig(
+            base_model="meta-llama/Llama-2-7b", datasets=[], run_name="test"
+        )
         assert cfg.base_model == "meta-llama/Llama-2-7b"
         assert cfg.datasets == []
+        assert cfg.run_name == "test"
 
     def test_default_lora(self) -> None:
-        cfg = TrainConfig(base_model="test")
+        cfg = TrainConfig(base_model="test", datasets=[], run_name="test")
         assert cfg.lora_rank == 32
         assert cfg.lora_alpha == 64
         assert cfg.lora_dropout == 0.05
 
     def test_default_training(self) -> None:
-        cfg = TrainConfig(base_model="test")
+        cfg = TrainConfig(base_model="test", datasets=[], run_name="test")
         assert cfg.max_seq_len == 2048
         assert cfg.num_epochs == 1
         assert cfg.per_device_batch_size == 2
@@ -27,7 +30,7 @@ class TestTrainConfigDefaults:
         assert cfg.warmup_ratio == 0.03
 
     def test_default_cleaning(self) -> None:
-        cfg = TrainConfig(base_model="test")
+        cfg = TrainConfig(base_model="test", datasets=[], run_name="test")
         assert cfg.clean is False
         assert cfg.dedup is False
         assert cfg.min_tokens == 10
@@ -36,12 +39,14 @@ class TestTrainConfigDefaults:
         assert cfg.max_special_ratio == 0.3
 
     def test_default_trust_remote_code(self) -> None:
-        cfg = TrainConfig(base_model="test")
+        cfg = TrainConfig(base_model="test", datasets=[], run_name="test")
         assert cfg.trust_remote_code is False
 
     def test_custom_values(self) -> None:
         cfg = TrainConfig(
             base_model="test",
+            datasets=[],
+            run_name="test",
             lora_rank=16,
             learning_rate=1e-4,
             trust_remote_code=True,
@@ -86,6 +91,7 @@ class TestModelInfo:
             architectures=["LlamaForCausalLM"],
             hidden_size=4096,
             num_layers=32,
+            dtype_bytes=2,
         )
         assert info.repo_id == "test/model"
         assert info.params_b == 7.0
@@ -97,6 +103,7 @@ class TestModelInfo:
             params_b=0.0,
             model_type="unknown",
             architectures=[],
+            dtype_bytes=2,
         )
         assert info.hidden_size is None
         assert info.num_layers is None
