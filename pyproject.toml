@@ -1,10 +1,10 @@
 [project]
 name = "aft"
 dynamic = ["version"]
-description = "Standalone fine-tuning and GPTQ quantization pipeline for instruction-following models."
+description = "Standalone QLoRA fine-tuning and quantization pipeline for instruction-following models."
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.12"
+requires-python = ">=3.12,<3.14"
 authors = [
     { name = "Malvavisc0" },
 ]
@@ -12,12 +12,13 @@ dependencies = [
     "torch",
     "torchvision",
     "transformers",
+    "safetensors",
     "peft",
     "trl",
     "bitsandbytes",
     "accelerate",
     "datasets",
-    "gptqmodel @ git+https://github.com/ModelCloud/GPTQModel.git",
+    "gptqmodel @ git+https://github.com/ModelCloud/GPTQModel.git@38b0a88c320b76bba1c791184d3b714f6b7caddd",
     "optimum",
     "fla-core",
     "huggingface-hub",

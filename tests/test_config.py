@@ -59,12 +59,12 @@ class TestTrainConfigDefaults:
 class TestQuantizeConfigDefaults:
     def test_defaults(self) -> None:
         cfg = QuantizeConfig()
-        assert cfg.bits == 4
-        # 128 is the group size vLLM's gptq_marlin kernel expects.
+        # Defaults mirror the documented CLI default (W8A8 INT8 SmoothQuant).
+        assert cfg.bits == 8
+        assert cfg.format == "w8a8"
         assert cfg.group_size == 128
-        # Activation order is the higher-quality path; the quantization cost
-        # is one-time but the artifact is permanent.
-        assert cfg.desc_act is True
+        # GPTQModel 7.15 disables act_group_aware when activation order is on.
+        assert cfg.desc_act is False
         assert cfg.calibration_dataset == "fineweb-edu"
         assert cfg.n_calibration_samples == 512
         assert cfg.calibration_seq_len == 2048
@@ -74,6 +74,9 @@ class TestQuantizeConfigDefaults:
         # Calibration should match serving-time formatting by default, and
         # incomplete layer coverage should be an error rather than a warning.
         assert cfg.use_chat_template is True
+        assert cfg.enable_thinking is True
+        assert cfg.reasoning_effort == "xhigh"
+        assert cfg.tool_call_format == "xml"
         assert cfg.strict_layer_coverage is True
 
     def test_custom_values(self) -> None:

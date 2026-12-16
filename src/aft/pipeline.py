@@ -18,7 +18,10 @@ from typing import Any, cast
 import torch
 from loguru import logger
 
-from aft.calibration import is_calibration_alias
+from aft.calibration import (
+    apply_chat_template_override,
+    is_calibration_alias,
+)
 from aft.cleaning import (
     CleanOptions,
     clean_dataset,
@@ -36,9 +39,14 @@ from aft.model_loading import (
     dtype_bytes,
     hf_token_from_env,
     load_model_inputs,
+    materialize_model_dir,
     resolve_dtype,
 )
-from aft.model_utils import copy_auxiliary_files, discover_lora_targets
+from aft.model_utils import (
+    copy_auxiliary_files,
+    discover_lora_targets,
+    persist_chat_template_override,
+)
 from aft.quant_spec import validate_quant_config
 from aft.quantize import (
     QuantizedArtifact,
@@ -184,6 +192,11 @@ def train(config: TrainConfig) -> Path:
 
     silence_noisy_loggers()
 
+    if not torch.cuda.is_available():
+        raise AftError("QLoRA training requires a CUDA GPU (bitsandbytes 4-bit).")
+    bf16_ok = torch.cuda.is_bf16_supported()
+    compute_dtype = torch.bfloat16 if bf16_ok else torch.float16
+
     hf_token = hf_token_from_env()
     out = (
         Path(config.output_dir)
@@ -211,7 +224,7 @@ def train(config: TrainConfig) -> Path:
         load_in_4bit=True,
         bnb_4bit_use_double_quant=True,
         bnb_4bit_quant_type="nf4",
-        bnb_4bit_compute_dtype=torch.bfloat16,
+        bnb_4bit_compute_dtype=compute_dtype,
     )
     model_kwargs: dict[str, Any] = dict(
         quantization_config=bnb,
@@ -240,22 +253,13 @@ def train(config: TrainConfig) -> Path:
 
     dataset, sft_dataset_kwargs = _build_train_dataset(config, tokenizer, hf_token)
 
-    total_steps = max(
-        1,
-        len(dataset)
-        * config.num_epochs
-        // (config.per_device_batch_size * config.gradient_accumulation_steps),
-    )
-    warmup_steps = max(1, int(total_steps * config.warmup_ratio))
-    bf16_ok = torch.cuda.is_bf16_supported()
-
     args = SFTConfig(
         output_dir=str(out / "checkpoints"),
         num_train_epochs=config.num_epochs,
         per_device_train_batch_size=config.per_device_batch_size,
         gradient_accumulation_steps=config.gradient_accumulation_steps,
         learning_rate=config.learning_rate,
-        warmup_steps=warmup_steps,
+        warmup_steps=config.warmup_ratio,
         bf16=bf16_ok,
         fp16=not bf16_ok,
         gradient_checkpointing=True,
@@ -319,6 +323,7 @@ def merge_adapter(
     *,
     trust_remote_code: bool = False,
     revision: str | None = None,
+    chat_template: str | None = None,
 ) -> Path:
     """Merge LoRA adapter into the base model as safetensors."""
     from peft import PeftModel
@@ -326,12 +331,13 @@ def merge_adapter(
     hf_token = hf_token_from_env()
     output.mkdir(parents=True, exist_ok=True)
     console.print(f"[cyan]Loading base model on CPU for merge: {base_model}[/cyan]")
-    hf_config, _, processor, _ = load_model_inputs(
+    hf_config, _, processor, tokenizer = load_model_inputs(
         base_model,
         trust_remote_code=trust_remote_code,
         token=hf_token,
         revision=revision,
     )
+    apply_chat_template_override(tokenizer, chat_template, processor)
     model_dtype = resolve_dtype(hf_config)
     auto_cls = auto_model_class(hf_config)
     model = auto_cls.from_pretrained(
@@ -352,69 +358,62 @@ def merge_adapter(
     model.save_pretrained(str(output), safe_serialization=True)
     processor.save_pretrained(str(output))
     copy_auxiliary_files(adapter_path, output)
+    persist_chat_template_override(output, chat_template)
     console.print(f"[green]✓ Merged → {output}[/green]")
     return output
 
 
-def _patch_fp8_device_validation() -> None:
-    """Work around gptqmodel 7.3.4's FP8 weight-only device assertion.
-
-    ``BaseQuantLinear.validate_device`` asserts ``isinstance(device, DEVICE)``
-    (an enum), but the FP8 weight-only finalize path passes a raw
-    ``torch.device``, crashing FP8 quantization on any CUDA host. Coerce
-    ``torch.device`` to the matching ``DEVICE`` member before validation.
-    """
-    from gptqmodel.models._const import DEVICE
-    from gptqmodel.nn_modules.qlinear import BaseQuantLinear
-
-    original = BaseQuantLinear.validate_device.__func__
-
-    def coercing(cls: Any, device: Any) -> None:
-        if isinstance(device, torch.device):
-            device = DEVICE(device.type)
-        original(cls, device)
-
-    # Monkeypatching a third-party classmethod: basedpyright can't model the
-    # assignment, and the bundled gptqmodel stubs declare the attribute's
-    # original signature. Cast the class to Any to make the patch explicit.
-    cast(Any, BaseQuantLinear).validate_device = classmethod(coercing)
-
-
 def quantize(
-    model_path: Path, output: Path, config: QuantizeConfig, *, token: str | None = None
+    model_path: Path | str,
+    output: Path,
+    config: QuantizeConfig,
+    *,
+    token: str | None = None,
 ) -> Path:
     """Quantize a merged model using the format-specific backend."""
     silence_noisy_loggers()
-    # Resolve to absolute paths *before* chdir-ing into the tempdir below —
-    # otherwise a relative --model/--output/JSONL-calibration path silently
-    # breaks once cwd moves.
-    model_path = Path(model_path).resolve()
+    spec = validate_quant_config(config)
+    hf_token = token if token is not None else hf_token_from_env()
+    source_model = str(model_path)
     output = Path(output).resolve()
     calibration_source = config.calibration_dataset
     if not is_calibration_alias(calibration_source):
-        calibration_path = Path(calibration_source)
+        calibration_path = Path(calibration_source).expanduser()
         if calibration_path.exists():
+            if not calibration_path.is_file():
+                raise AftError(f"Calibration path is not a file: {calibration_path}")
             config = replace(
                 config, calibration_dataset=str(calibration_path.resolve())
             )
+    if config.chat_template is not None:
+        template_path = Path(config.chat_template).expanduser().resolve()
+        if not template_path.is_file():
+            raise AftError(f"Chat template file not found: {template_path}")
+        config = replace(config, chat_template=str(template_path))
+    local_model_path = materialize_model_dir(
+        model_path, revision=config.revision, token=hf_token
+    )
     if config.format == "w8a8":
         from aft.w8a8 import quantize_w8a8
 
-        return quantize_w8a8(model_path, output, config, token=token)
-    spec = validate_quant_config(config)
+        return quantize_w8a8(
+            local_model_path,
+            output,
+            config,
+            token=hf_token,
+            source_model=source_model,
+            spec=spec,
+        )
     is_fp8 = config.format == "fp8"
-    if is_fp8:
-        _patch_fp8_device_validation()
     prev_cwd = os.getcwd()
     try:
         with tempfile.TemporaryDirectory(prefix="gptq_") as tmp_dir:
             os.chdir(tmp_dir)
-            hf_token = token if token is not None else hf_token_from_env()
             output.mkdir(parents=True, exist_ok=True)
             model, processor, _hf_config, calibration = load_model_for_quantization(
-                model_path, config, hf_token=hf_token
+                local_model_path, config, hf_token=hf_token
             )
-            materialize_meta_params(model, model_path)
+            materialize_meta_params(model, local_model_path)
             # Relax gptqmodel's strict module matching so unrecognised layers
             # can be reported from real coverage instead of aborting the load.
             model.layer_modules_strict = False
@@ -422,8 +421,15 @@ def quantize(
             console.print(f"[cyan]Quantizing → {spec.label} {extra_info}...[/cyan]")
             try:
                 from gptqmodel import CalibrationConfig
+                from gptqmodel.quantization.config import SinkTokenPolicy
 
-                model.quantize(CalibrationConfig(dataset=calibration))
+                model.quantize(
+                    CalibrationConfig(
+                        dataset=calibration,
+                        batch_size="auto",
+                        attention_sink=(SinkTokenPolicy(exclude=True),),
+                    )
+                )
             except (OSError, RuntimeError, ValueError) as e:
                 raise AftError(f"{spec.label} quantization failed.") from e
             report_layer_coverage(model, strict=config.strict_layer_coverage)
@@ -431,11 +437,12 @@ def quantize(
                 model=model,
                 processor=processor,
                 output=output,
-                model_path=model_path,
+                model_path=local_model_path,
                 config=config,
                 quant_label=spec.label,
                 vllm_quant_arg=spec.vllm_arg,
                 n_calibration_samples=len(calibration),
+                source_model=source_model,
             ).save()
             return output
     finally:

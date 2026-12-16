@@ -143,14 +143,21 @@ def print_recommendation(rec: Recommendation, model: str) -> None:
         f"  --model {model} \\",
         "  --dataset <DATASET> \\",
         "  --run-name <RUN_NAME> \\",
-        "  --output ./models/<RUN_NAME> \\",
-        f"  --lora-rank {rec.lora_rank} \\",
-        f"  --max-seq-len {rec.max_seq_len} \\",
-        f"  --epochs {rec.epochs} \\",
-        f"  --batch-size {rec.batch_size} \\",
-        f"  --grad-accum {rec.gradient_accumulation_steps} \\",
-        f"  --learning-rate {rec.learning_rate:.0e}",
+        "  --output ./models \\",
     ]
+    if rec.max_memory:
+        memory_spec = ",".join(f"{k}={v}" for k, v in rec.max_memory.items())
+        cmd_lines.append(f'  --max-memory "{memory_spec}" \\')
+    cmd_lines.extend(
+        [
+            f"  --lora-rank {rec.lora_rank} \\",
+            f"  --max-seq-len {rec.max_seq_len} \\",
+            f"  --epochs {rec.epochs} \\",
+            f"  --batch-size {rec.batch_size} \\",
+            f"  --grad-accum {rec.gradient_accumulation_steps} \\",
+            f"  --learning-rate {rec.learning_rate:.0e}",
+        ]
+    )
     console.print("[bold]📋 Copy-paste command:[/bold]")
     for line in cmd_lines:
         console.print(f"  [dim]{escape(line)}[/dim]")

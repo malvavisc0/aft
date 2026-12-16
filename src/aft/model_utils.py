@@ -114,6 +114,13 @@ def copy_auxiliary_files(source: str | Path, destination: Path) -> list[str]:
     return copied
 
 
+def persist_chat_template_override(output: Path, chat_template: str | None) -> None:
+    """Write the configured chat template last so it wins over copied files."""
+    if chat_template is None:
+        return
+    (output / "chat_template.jinja").write_text(Path(chat_template).read_text())
+
+
 def library_versions() -> dict[str, str]:
     """Collect version strings for provenance."""
     return {

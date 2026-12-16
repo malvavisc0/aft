@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -19,6 +20,16 @@ from aft.model_utils import library_versions
 #: absolute temp path from the build host or record a host-specific VRAM
 #: decision that is meaningless to consumers.
 _LEAKED_QUANT_META_KEYS: tuple[str, ...] = ("offload_to_disk_path",)
+
+
+def chat_template_sha256(chat_template: str | None) -> str | None:
+    """Hash a chat-template file so resume/provenance can detect changes."""
+    if chat_template is None:
+        return None
+    path = Path(chat_template)
+    if not path.is_file():
+        raise AftError(f"Chat template file not found: {path}")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def write_provenance(
@@ -43,6 +54,7 @@ def write_provenance(
             "desc_act": config.desc_act,
             "smoothing_strength": config.smoothing_strength,
             "ignore_layers": config.ignore_layers,
+            "strict_layer_coverage": config.strict_layer_coverage,
         },
         "calibration": {
             "dataset": config.calibration_dataset,
@@ -50,6 +62,11 @@ def write_provenance(
             "actual_samples": n_calibration_samples,
             "seq_len": config.calibration_seq_len,
             "chat_template_applied": config.use_chat_template,
+            "chat_template": config.chat_template,
+            "chat_template_sha256": chat_template_sha256(config.chat_template),
+            "enable_thinking": config.enable_thinking,
+            "reasoning_effort": config.reasoning_effort,
+            "tool_call_format": config.tool_call_format,
         },
         "versions": library_versions(),
         "cuda_capability": (
@@ -75,7 +92,10 @@ def _sanitize_json_file(path: Path, mutate: Callable[[dict[str, Any]], None]) ->
     if not path.is_file():
         return
     raw = path.read_text()
-    data = json.loads(raw)
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise AftError(f"{path} is not valid JSON.") from exc
     if not isinstance(data, dict):
         raise AftError(f"Expected a JSON object in {path}.")
     mutate(data)

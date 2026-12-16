@@ -30,6 +30,26 @@ def require_csv(value: str, *, option: str) -> list[str]:
     return items
 
 
+def parse_max_memory(value: str | None) -> dict[str, str] | None:
+    """Parse ``device=size,...`` into HuggingFace's ``max_memory`` dict."""
+    items = parse_csv(value)
+    if items is None:
+        return None
+    result: dict[str, str] = {}
+    for item in items:
+        if "=" not in item:
+            raise typer.BadParameter(
+                f"--max-memory expects 'device=size,...'; got {item!r}."
+            )
+        device, size = (part.strip() for part in item.split("=", 1))
+        if not device or not size:
+            raise typer.BadParameter(
+                f"--max-memory expects non-empty device and size; got {item!r}."
+            )
+        result[device] = size
+    return result
+
+
 def resolve_quant_type(quant_type: str) -> tuple[int, str, str, str]:
     """Validate `--quant-type` instead of silently falling back to Int4."""
     try:

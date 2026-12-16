@@ -123,6 +123,26 @@ class TestSanitizeLeakedPaths:
         # Must not raise when the config files were never written.
         sanitize_saved_config(tmp_path)
 
+    def test_malformed_config_json_raises_aft_error(self, tmp_path: Path) -> None:
+        (tmp_path / "config.json").write_text("{not json")
+        with pytest.raises(AftError, match="not valid JSON"):
+            sanitize_saved_config(tmp_path)
+
+
+class TestPersistChatTemplateOverride:
+    def test_writes_override_over_copied_template(self, tmp_path: Path) -> None:
+        from aft.model_utils import persist_chat_template_override
+
+        source = tmp_path / "source.jinja"
+        source.write_text("{{ override }}")
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "chat_template.jinja").write_text("{{ bundled }}")
+
+        persist_chat_template_override(out, str(source))
+
+        assert (out / "chat_template.jinja").read_text() == "{{ override }}"
+
 
 class TestChatTemplateOverride:
     def _load(self, tmp_path: Path, config: QuantizeConfig) -> Any:

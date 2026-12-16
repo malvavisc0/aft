@@ -3,16 +3,28 @@
 from __future__ import annotations
 
 import os
+import re
+from pathlib import Path
 from typing import Any
 
 import torch
 
 from aft.errors import AftError
 
+_HF_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+
 
 def hf_token_from_env() -> str | None:
     """HuggingFace API token from the environment, or ``None`` if unset."""
     return os.getenv("HF_TOKEN") or None
+
+
+def _raw_config_attr(config: Any, name: str) -> Any:
+    """Read an attribute without triggering transformers deprecation properties."""
+    if isinstance(config, dict):
+        return config.get(name)
+    data = vars(config)
+    return data.get(name)
 
 
 def resolve_dtype(hf_config: Any) -> torch.dtype:
@@ -31,14 +43,14 @@ def resolve_dtype(hf_config: Any) -> torch.dtype:
         AftError: When no dtype can be resolved.  Loading a model at the
             wrong dtype silently corrupts the weights, so we refuse to guess.
     """
+    text_config = _raw_config_attr(hf_config, "text_config")
     candidates: list[Any] = [
-        getattr(hf_config, "dtype", None),
-        getattr(hf_config, "torch_dtype", None),
+        _raw_config_attr(hf_config, "dtype"),
+        _raw_config_attr(hf_config, "torch_dtype"),
     ]
-    text_config = getattr(hf_config, "text_config", None)
     if text_config is not None:
-        candidates.append(getattr(text_config, "dtype", None))
-        candidates.append(getattr(text_config, "torch_dtype", None))
+        candidates.append(_raw_config_attr(text_config, "dtype"))
+        candidates.append(_raw_config_attr(text_config, "torch_dtype"))
 
     for value in candidates:
         if isinstance(value, torch.dtype):
@@ -54,7 +66,7 @@ def resolve_dtype(hf_config: Any) -> torch.dtype:
         " text_config.torch_dtype.\n"
         "  Loading at the wrong dtype silently corrupts weights,"
         " so we refuse to guess.\n"
-        "  Pass --dtype explicitly or fix the model config."
+        "  Fix the model config so it declares an explicit dtype."
     )
 
 
@@ -71,10 +83,34 @@ def dtype_bytes(dtype: torch.dtype) -> int:
 
 def is_multimodal(hf_config: Any) -> bool:
     """Whether the config describes a conditional-generation (multimodal) model."""
-    architectures = hf_config.architectures
-    if any(str(a).endswith("ForConditionalGeneration") for a in architectures):
+    architectures = getattr(hf_config, "architectures", None)
+    if architectures is not None and any(
+        str(arch).endswith("ForConditionalGeneration") for arch in architectures
+    ):
         return True
     return getattr(hf_config, "vision_config", None) is not None
+
+
+def materialize_model_dir(
+    model_ref: str | Path,
+    *,
+    revision: str | None = None,
+    token: str | None = None,
+) -> Path:
+    """Resolve a local model directory or snapshot a HuggingFace repo ID."""
+    path = Path(model_ref).expanduser()
+    if path.is_dir():
+        return path.resolve()
+    ref = str(model_ref)
+    if isinstance(model_ref, Path) or not _HF_REPO_ID_RE.match(ref):
+        raise AftError(f"Model directory not found: {path}")
+    from huggingface_hub import snapshot_download
+
+    try:
+        snapshot = snapshot_download(repo_id=ref, revision=revision, token=token)
+    except (OSError, ValueError) as exc:
+        raise AftError(f"Could not download model '{ref}': {exc}") from exc
+    return Path(snapshot).resolve()
 
 
 def auto_model_class(hf_config: Any) -> Any:

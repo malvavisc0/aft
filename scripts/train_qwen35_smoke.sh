@@ -24,9 +24,21 @@ TEMPLATE="$REPO_ROOT/experiments/qwen3.5/chat_template.jinja"
 # Default discovery misses the GatedDeltaNet projections; list them explicitly.
 TARGETS="q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj,out_proj,in_proj_qkv,in_proj_z"
 
+skip_quantize=0
+run_args=()
+for arg in "$@"; do
+    if [[ "$arg" == "--skip-quantize" ]]; then
+        skip_quantize=1
+    else
+        run_args+=("$arg")
+    fi
+done
+
 # import fla.ops before transformers so the fused Triton GatedDeltaNet
 # kernels resolve (fla-core does not expose fla.ops from its __init__;
 # without this the model uses the slow pure-torch fallback).
+# Training+merge run in this fla-imported process; quantization runs in a
+# fresh process below because gptqmodel's Triton patch conflicts with fla.
 "$REPO_ROOT/.venv/bin/python" -c '
 import fla.ops  # noqa: F401
 import sys
@@ -49,4 +61,13 @@ main()
     --learning-rate 1e-4 \
     --target-modules "$TARGETS" \
     --quant-type int4 \
-    "$@"
+    --skip-quantize \
+    ${run_args[@]+"${run_args[@]}"}
+
+if [[ "$skip_quantize" -eq 0 ]]; then
+    "$REPO_ROOT/.venv/bin/aft" quantize \
+        --model "./models/$RUN_NAME/merged" \
+        --output "./models/$RUN_NAME/gptq-int4" \
+        --quant-type int4 \
+        --chat-template "$TEMPLATE"
+fi

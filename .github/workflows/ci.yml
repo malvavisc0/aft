@@ -16,22 +16,33 @@ jobs:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v4
+      - uses: actions/checkout@v6.0.2
+      - uses: astral-sh/setup-uv@v8.1.0
         with:
           version: "latest"
       - run: uv sync --group dev --no-install-package gptqmodel --no-install-package bitsandbytes
       - name: Ruff check
-        run: uv run ruff check src/ tests/
+        run: uv run ruff check src/ tests/ scripts/ backends/w8a8/worker.py
       - name: Ruff format check
-        run: uv run ruff format --check src/ tests/
+        run: uv run ruff format --check src/ tests/ scripts/ backends/w8a8/worker.py
+      - name: Type check
+        run: uv run basedpyright
+      - name: Dead code
+        run: uvx vulture src/aft
+      - name: Complexity gate
+        run: |
+          report=$(uvx radon cc src/aft -nc)
+          if [ -n "$report" ]; then
+            echo "$report"
+            exit 1
+          fi
 
   test:
     name: Test (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.14"]
+        python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v6.0.2
       - uses: astral-sh/setup-uv@v8.1.0

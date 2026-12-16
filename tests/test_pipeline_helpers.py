@@ -17,7 +17,12 @@ import torch
 
 from aft.errors import AftError
 from aft.meta_tensors import materialize_meta_params, shards_for
-from aft.model_loading import hf_token_from_env, is_multimodal, resolve_dtype
+from aft.model_loading import (
+    hf_token_from_env,
+    is_multimodal,
+    materialize_model_dir,
+    resolve_dtype,
+)
 from aft.model_utils import discover_lora_targets
 from aft.quantize import report_layer_coverage
 
@@ -71,6 +76,41 @@ class TestIsMultimodal:
     def test_plain_causal_lm_is_not_multimodal(self) -> None:
         cfg = SimpleNamespace(architectures=["LlamaForCausalLM"], vision_config=None)
         assert is_multimodal(cfg) is False
+
+    def test_missing_architectures_does_not_crash(self) -> None:
+        cfg = SimpleNamespace()
+        assert is_multimodal(cfg) is False
+
+
+class TestMaterializeModelDir:
+    def test_returns_resolved_existing_directory(self, tmp_path: Path) -> None:
+        assert materialize_model_dir(tmp_path) == tmp_path.resolve()
+
+    def test_raises_for_missing_local_path(self, tmp_path: Path) -> None:
+        with pytest.raises(AftError, match="Model directory not found"):
+            materialize_model_dir(tmp_path / "missing")
+
+    def test_snapshots_hub_repo_id(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        snapshot = tmp_path / "snapshot"
+        snapshot.mkdir()
+        calls: dict[str, object] = {}
+
+        def fake_download(
+            *, repo_id: str, revision: str | None, token: str | None
+        ) -> str:
+            calls.update(repo_id=repo_id, revision=revision, token=token)
+            return str(snapshot)
+
+        monkeypatch.setattr("huggingface_hub.snapshot_download", fake_download)
+        result = materialize_model_dir("org/model", revision="abc123", token="hf_test")
+        assert result == snapshot.resolve()
+        assert calls == {
+            "repo_id": "org/model",
+            "revision": "abc123",
+            "token": "hf_test",
+        }
 
 
 class _TinyModel(torch.nn.Module):
@@ -171,6 +211,22 @@ class TestShardsFor:
         (tmp_path / "model.safetensors.index.json").write_text("this is not valid json")
         with pytest.raises(AftError, match="Malformed safetensors index"):
             shards_for(tmp_path, {"a.weight"})
+
+
+class TestRecomputeRopeBuffers:
+    def test_recomputes_qwen35_vision_axial_rope(self, tmp_path: Path) -> None:
+        from transformers.models.qwen3_5.configuration_qwen3_5 import (
+            Qwen3_5VisionConfig,
+        )
+        from transformers.models.qwen3_5.modeling_qwen3_5 import (
+            Qwen3_5VisionRotaryEmbedding,
+        )
+
+        module = Qwen3_5VisionRotaryEmbedding(Qwen3_5VisionConfig()).to("meta")
+        model = torch.nn.Sequential(module)
+        materialize_meta_params(model, tmp_path)
+        assert not module.inv_freq.is_meta
+        assert torch.isfinite(module.inv_freq).all()
 
 
 class TestMaterializeMetaParams:

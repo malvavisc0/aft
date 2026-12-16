@@ -261,6 +261,37 @@ class TestFlattenRowToText:
     def test_empty_messages_returns_none(self) -> None:
         assert flatten_row_to_text({"messages": []}) is None
 
+    def test_preserves_tool_calls_and_reasoning(self) -> None:
+        row = {
+            "messages": [
+                {
+                    "role": "assistant",
+                    "reasoning_content": "need the file",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "c1", "function": {"name": "read", "arguments": {}}}
+                    ],
+                }
+            ]
+        }
+        out = flatten_row_to_text(row)
+        assert out is not None
+        assert "need the file" in out
+        assert '"name": "read"' in out
+
+    def test_flattens_json_encoded_messages_column(self) -> None:
+        import json
+
+        messages = [
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": "answer"},
+        ]
+        row = {"messages": json.dumps(messages)}
+        out = flatten_row_to_text(row)
+        assert out is not None
+        assert "assistant: answer" in out
+        assert flatten_row_to_text(row, "messages") == out
+
 
 class TestParseDatasetSpec:
     def test_plain_repo_defaults_to_train(self) -> None:

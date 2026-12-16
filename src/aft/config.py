@@ -60,15 +60,16 @@ class TrainConfig:
 class QuantizeConfig:
     """GPTQ / W8A8 / FP8 quantization phase configuration."""
 
-    bits: int = 4
-    #: 128 is what vLLM's ``gptq_marlin`` kernel expects (or -1 per-column).
+    bits: int = 8
+    #: 128 is recommended for vLLM's ``gptq_marlin`` kernel (64, 32 and -1
+    #: per-column are also supported).
     group_size: int = 128
     #: Activation-order reorders columns by activation magnitude before
-    #: quantizing, which noticeably improves accuracy on models with outlier
-    #: activations (most instruct/reasoning fine-tunes). It is slower to
-    #: quantize but the artifact is permanent — prefer quality by default.
-    desc_act: bool = True
-    format: str = "gptq"  # "gptq" | "w8a8" | "fp8"
+    #: quantizing. GPTQModel 7.15 disables ``act_group_aware`` (per-group scale
+    #: protection for activation-sink rows) when this is enabled, so the
+    #: default follows the library's safer setting.
+    desc_act: bool = False
+    format: str = "w8a8"  # "gptq" | "w8a8" | "fp8"
     calibration_dataset: str = "fineweb-edu"
     #: 512 samples (the llm-compressor recipe recommendation) give SmoothQuant
     #: scales and GPTQ Hessians enough activation statistics for a
@@ -82,6 +83,10 @@ class QuantizeConfig:
     #: Path to a local .jinja chat template that overrides the tokenizer's
     #: bundled one, so calibration matches the serving template.
     chat_template: str | None = None
+    #: Template kwargs, passed explicitly so calibration matches training/serving.
+    enable_thinking: bool = True
+    reasoning_effort: str = "xhigh"
+    tool_call_format: str = "xml"
     #: Fail if any quantizable layer is unexpectedly skipped.
     strict_layer_coverage: bool = True
     #: SmoothQuant smoothing intensity for W8A8 INT8 (0 = none, 1 = full).

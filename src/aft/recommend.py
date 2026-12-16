@@ -59,7 +59,7 @@ def detect_system_ram_mib() -> int | None:
                 if line.startswith("MemTotal:"):
                     kb = int(line.split()[1])
                     return kb // 1024
-    except (FileNotFoundError, ValueError):
+    except (OSError, ValueError):
         pass
     return None
 
@@ -72,6 +72,7 @@ _DTYPE_BYTES: dict[str, int] = {
     "BF16": 2,
     "F8_E4M3": 1,
     "F8_E5M2": 1,
+    "F8_E8M0": 1,
     "I64": 8,
     "I32": 4,
     "I16": 2,
@@ -111,6 +112,9 @@ def _checkpoint_dtype_bytes(parameters: Mapping[str, int], total: int) -> int:
     """Mean bytes per parameter from the safetensors dtype histogram."""
     if not parameters:
         raise AftError("Safetensors metadata has no per-dtype parameter counts.")
+    unknown = sorted(set(parameters) - set(_DTYPE_BYTES))
+    if unknown:
+        raise AftError(f"Unsupported safetensors dtype(s): {', '.join(unknown)}.")
     total_bytes = sum(
         count * _DTYPE_BYTES[dtype] for dtype, count in parameters.items()
     )
@@ -145,11 +149,14 @@ def fetch_model_info(repo_id: str, token: str | None = None) -> ModelInfo:
     )
     raw_layer_types = cast(list[str] | None, _config_get(config, "layer_types"))
     layer_types = list(dict.fromkeys(raw_layer_types)) if raw_layer_types else []
+    model_type = config.get("model_type")
+    if not isinstance(model_type, str) or not model_type:
+        raise AftError(f"Model {repo_id} config has no model_type.")
 
     return ModelInfo(
         repo_id=repo_id,
         params_b=safetensors.total / 1e9,
-        model_type=config["model_type"],
+        model_type=model_type,
         architectures=architectures,
         hidden_size=cast(int | None, _config_get(config, "hidden_size")),
         num_layers=cast(int | None, _config_get(config, "num_hidden_layers")),

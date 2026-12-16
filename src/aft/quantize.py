@@ -14,7 +14,7 @@ from aft.calibration import apply_chat_template_override, get_calibration_data
 from aft.config import QuantizeConfig
 from aft.errors import AftError
 from aft.model_loading import load_model_inputs, resolve_dtype
-from aft.model_utils import copy_auxiliary_files
+from aft.model_utils import copy_auxiliary_files, persist_chat_template_override
 from aft.ui import console
 
 #: Layers GPTQ intentionally leaves in full precision; they must not count as
@@ -104,16 +104,10 @@ def load_model_for_quantization(
             " are not represented.[/yellow]"
         )
 
-    apply_chat_template_override(tokenizer, config.chat_template)
+    apply_chat_template_override(tokenizer, config.chat_template, processor)
 
     console.print("[cyan]Building calibration dataset...[/cyan]")
-    calibration = get_calibration_data(
-        tokenizer,
-        config.calibration_dataset,
-        config.n_calibration_samples,
-        config.calibration_seq_len,
-        use_chat_template=config.use_chat_template,
-    )
+    calibration = get_calibration_data(tokenizer, config, token=hf_token)
 
     if is_fp8:
         quant_cfg = GptqCfg(bits=8, format=FORMAT.FP8)
@@ -131,7 +125,7 @@ def load_model_for_quantization(
         model = GPTQModel.from_pretrained(
             str(model_path),
             quantize_config=quant_cfg,
-            torch_dtype=model_dtype,
+            dtype=model_dtype,
             trust_remote_code=config.trust_remote_code,
         )
     except (OSError, RuntimeError, ValueError) as e:
@@ -159,16 +153,18 @@ class QuantizedArtifact:
     quant_label: str
     vllm_quant_arg: str
     n_calibration_samples: int
+    source_model: str | None = None
 
     def save(self) -> None:
         """Save weights, processor, aux files, sanitized configs, provenance."""
         self.model.save_quantized(str(self.output))
         self.processor.save_pretrained(str(self.output))
         copy_auxiliary_files(self.model_path, self.output)
+        persist_chat_template_override(self.output, self.config.chat_template)
         sanitize_saved_config(self.output)
         write_provenance(
             self.output,
-            source=str(self.model_path),
+            source=self.source_model or str(self.model_path),
             config=self.config,
             quant_label=self.quant_label,
             revision=self.config.revision,

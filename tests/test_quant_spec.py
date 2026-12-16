@@ -45,3 +45,13 @@ def test_w8a8_ignores_gptq_group_size() -> None:
         QuantizeConfig(format="w8a8", group_size=7, smoothing_strength=0.5)
     )
     assert spec.vllm_arg == "compressed-tensors"
+
+
+def test_w8a8_rejects_wrong_bit_width() -> None:
+    with pytest.raises(AftError, match="bits=8"):
+        validate_quant_config(QuantizeConfig(format="w8a8", bits=4))
+
+
+def test_gptq_rejects_unsupported_bit_width() -> None:
+    with pytest.raises(AftError, match="bit width"):
+        validate_quant_config(QuantizeConfig(format="gptq", bits=16))

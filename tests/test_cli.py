@@ -36,6 +36,7 @@ class TestCliHelp:
         out = _plain(result.output)
         assert "--model" in out
         assert "--dataset" in out
+        assert "--max-memory" in out
 
     def test_quantize_help(self) -> None:
         result = runner.invoke(app, ["quantize", "--help"])
@@ -43,6 +44,7 @@ class TestCliHelp:
         out = _plain(result.output)
         assert "--model" in out
         assert "--quant-type" in out
+        assert "--enable-thinking" in out
 
     def test_push_help(self) -> None:
         result = runner.invoke(app, ["push", "--help"])

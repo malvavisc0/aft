@@ -63,6 +63,9 @@ def validate_quant_config(config: QuantizeConfig) -> QuantSpec:
             f"  Valid options: {', '.join(sorted(_VALID_FORMATS))}"
         )
 
+    if config.format in ("w8a8", "fp8") and config.bits != 8:
+        raise AftError(f"{config.format.upper()} requires bits=8; got {config.bits}.")
+
     if config.format == "w8a8":
         if not 0.0 <= config.smoothing_strength <= 1.0:
             raise AftError(
@@ -76,11 +79,14 @@ def validate_quant_config(config: QuantizeConfig) -> QuantSpec:
         _warn_fp8_below_sm89()
         return QuantSpec("FP8", "fp8")
 
+    if config.bits not in (2, 3, 4, 8):
+        raise AftError(
+            f"Unsupported GPTQ bit width {config.bits}.  Valid options: 2, 3, 4, or 8."
+        )
     if config.group_size not in _VALID_GROUP_SIZES:
         raise AftError(
             f"Unsupported GPTQ group size {config.group_size}.\n"
             "  Valid options: 128 (recommended), 64, 32, or -1"
-            " (per-column).\n"
-            "  vLLM's gptq_marlin kernel expects 128 or -1."
+            " (per-column); vLLM's gptq_marlin kernel supports all four."
         )
     return QuantSpec(f"GPTQ Int{config.bits}", "gptq_marlin")

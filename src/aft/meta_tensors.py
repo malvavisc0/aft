@@ -123,6 +123,46 @@ class _MetaInstaller:
         return materialized
 
 
+def _rope_init_fn(module: torch.nn.Module, config: Any, name: str) -> Any:
+    """Resolve the rope init callable for one config-backed rotary module."""
+    from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+
+    rope_params = config.rope_parameters
+    rope_type = getattr(module, "rope_type", None) or rope_params.get(
+        "rope_type", "default"
+    )
+    fn = getattr(module, f"compute_{rope_type}_rope_parameters", None)
+    if fn is None and rope_type == "default":
+        fn = getattr(module, "compute_default_rope_parameters", None)
+    if fn is None:
+        fn = ROPE_INIT_FUNCTIONS.get(rope_type)
+    if fn is None:
+        raise AftError(
+            f"Cannot recompute meta inv_freq for '{name}': unsupported"
+            f" rope_type {rope_type!r}."
+        )
+    return fn
+
+
+def _compute_inv_freq(module: torch.nn.Module, name: str) -> torch.Tensor:
+    """Compute the rotary ``inv_freq`` buffer for one meta module."""
+    config = getattr(module, "config", None)
+    if config is not None:
+        inv_freq, attention_scaling = _rope_init_fn(module, config, name)(
+            config, device=torch.device("cpu")
+        )
+        cast(Any, module).attention_scaling = attention_scaling
+        return inv_freq
+    if hasattr(module, "dim") and hasattr(module, "theta"):
+        dim = cast(int, module.dim)
+        theta = cast(float, module.theta)
+        return 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
+    raise AftError(
+        f"'{name}.inv_freq' is on the meta device and this module has"
+        " neither config/rope_type nor dim/theta to recompute it from."
+    )
+
+
 def _recompute_rope_buffers(model: torch.nn.Module) -> int:
     """Recompute rotary-embedding ``inv_freq`` buffers left on the meta device.
 
@@ -132,8 +172,11 @@ def _recompute_rope_buffers(model: torch.nn.Module) -> int:
     HF architectures:
 
     * Text/"config-driven" rotary modules (``self.config``, ``self.rope_type``):
-      ``inv_freq`` comes from ``ROPE_INIT_FUNCTIONS[rope_type](config, device=...)``,
-      or ``compute_default_rope_parameters`` for ``rope_type == "default"``.
+      ``inv_freq`` comes from the module's architecture-specific
+      ``compute_<rope_type>_rope_parameters`` hook when present, otherwise
+      ``ROPE_INIT_FUNCTIONS[rope_type](config, device=...)``.  Attention models
+      such as Qwen3.5 vision use per-architecture rope types (e.g. ``axial``)
+      that are not in the generic table.
     * Standalone vision rotary modules (``self.dim``, ``self.theta``, no
       config): ``inv_freq = 1 / theta ** (arange(0, dim, 2) / dim)``.
     """
@@ -142,34 +185,7 @@ def _recompute_rope_buffers(model: torch.nn.Module) -> int:
         buf = getattr(module, "inv_freq", None)
         if buf is None or not buf.is_meta:
             continue
-
-        config = getattr(module, "config", None)
-        if config is not None:
-            from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
-
-            rope_params = config.rope_parameters
-            rope_type = rope_params.get("rope_type", "default")
-            rope_init_fn = (
-                cast(Any, module).compute_default_rope_parameters
-                if rope_type == "default"
-                else ROPE_INIT_FUNCTIONS[rope_type]
-            )
-            inv_freq, attention_scaling = rope_init_fn(
-                config, device=torch.device("cpu")
-            )
-            cast(Any, module).attention_scaling = attention_scaling
-        elif hasattr(module, "dim") and hasattr(module, "theta"):
-            dim = cast(int, module.dim)
-            theta = cast(float, module.theta)
-            inv_freq = 1.0 / (
-                theta ** (torch.arange(0, dim, 2, dtype=torch.float) / dim)
-            )
-        else:
-            raise AftError(
-                f"'{name}.inv_freq' is on the meta device and this module has"
-                " neither config/rope_type nor dim/theta to recompute it from."
-            )
-
+        inv_freq = _compute_inv_freq(module, name)
         module.register_buffer("inv_freq", inv_freq, persistent=False)
         if hasattr(module, "original_inv_freq"):
             module.register_buffer(

@@ -27,8 +27,8 @@ from aft.calibration import (
 from aft.config import QuantizeConfig
 from aft.errors import AftError
 from aft.model_loading import hf_token_from_env, load_model_inputs
-from aft.model_utils import copy_auxiliary_files
-from aft.quant_spec import validate_quant_config
+from aft.model_utils import copy_auxiliary_files, persist_chat_template_override
+from aft.quant_spec import QuantSpec, validate_quant_config
 from aft.ui import console
 
 _BACKEND_RELATIVE = Path("backends") / "w8a8"
@@ -177,15 +177,19 @@ def quantize_w8a8(
     config: QuantizeConfig,
     *,
     token: str | None = None,
+    source_model: str | None = None,
+    spec: QuantSpec | None = None,
 ) -> Path:
     """Quantize a merged model to W8A8 INT8 with SmoothQuant.
 
     The worker runs in the isolated backend environment; this process only
     prepares inputs and validates the resulting compressed-tensors artifact.
     """
-    spec = validate_quant_config(config)
+    spec = spec or validate_quant_config(config)
     project = _backend_project()
     hf_token = token if token is not None else hf_token_from_env()
+    model_path = Path(model_path).resolve()
+    output = Path(output).resolve()
 
     _, multimodal, processor, tokenizer = load_model_inputs(
         str(model_path),
@@ -199,16 +203,10 @@ def quantize_w8a8(
             "  The calibration set carries no image/video data, so the vision"
             " tower's activation ranges would be unconstrained."
         )
-    apply_chat_template_override(tokenizer, config.chat_template)
+    apply_chat_template_override(tokenizer, config.chat_template, processor)
 
     console.print("[cyan]Building calibration dataset...[/cyan]")
-    calibration = get_calibration_data(
-        tokenizer,
-        config.calibration_dataset,
-        config.n_calibration_samples,
-        config.calibration_seq_len,
-        use_chat_template=config.use_chat_template,
-    )
+    calibration = get_calibration_data(tokenizer, config, token=hf_token)
 
     with tempfile.TemporaryDirectory(prefix="aft_w8a8_") as tmp:
         workdir = Path(tmp)
@@ -250,9 +248,10 @@ def quantize_w8a8(
     _validate_artifact(output)
     processor.save_pretrained(str(output))
     copy_auxiliary_files(model_path, output)
+    persist_chat_template_override(output, config.chat_template)
     write_provenance(
         output,
-        source=str(model_path),
+        source=source_model or str(model_path),
         config=config,
         quant_label=spec.label,
         revision=config.revision,

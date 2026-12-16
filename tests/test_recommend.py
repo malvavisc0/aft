@@ -173,3 +173,29 @@ class TestRecommend:
         rec = recommend(info, vram_mib=24576, ram_mib=65536, bf16_supported=True)
         effective = rec.batch_size * rec.gradient_accumulation_steps
         assert effective >= 16
+
+
+class TestRecommendBoundaries:
+    def test_unknown_dtype_raises_aft_error(self) -> None:
+        info = MagicMock()
+        info.safetensors.total = 1000
+        info.safetensors.parameters = {"NEWDTYPE": 1000}
+        info.config = {"model_type": "llama"}
+        info.sha = "abc"
+        with (
+            patch("huggingface_hub.HfApi.model_info", return_value=info),
+            pytest.raises(AftError, match="Unsupported safetensors dtype"),
+        ):
+            fetch_model_info("org/model")
+
+    def test_missing_model_type_raises_aft_error(self) -> None:
+        info = MagicMock()
+        info.safetensors.total = 1000
+        info.safetensors.parameters = {"BF16": 1000}
+        info.config = {}
+        info.sha = "abc"
+        with (
+            patch("huggingface_hub.HfApi.model_info", return_value=info),
+            pytest.raises(AftError, match="no model_type"),
+        ):
+            fetch_model_info("org/model")

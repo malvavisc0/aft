@@ -1,6 +1,7 @@
 """Dataset cleaning utilities for fine-tuning."""
 
 import hashlib
+import json
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -89,20 +90,60 @@ def _message_text(content: object) -> str:
     return str(content) if content is not None else ""
 
 
+def _parse_message_list(value: object) -> list[Any] | None:
+    """Accept a message list directly or JSON-encoded (as JSONL columns are)."""
+    if isinstance(value, list):
+        return value
+    if isinstance(value, str):
+        parsed = json.loads(value)
+        if isinstance(parsed, list):
+            return parsed
+    return None
+
+
+def _flatten_one_message(message: Mapping[str, Any]) -> str | None:
+    for role_key, content_key in _MESSAGE_ROLE_CONTENT_KEYS:
+        if role_key not in message:
+            continue
+        chunks: list[str] = []
+        text = (
+            _message_text(message[content_key])
+            if content_key in message and message[content_key] is not None
+            else ""
+        )
+        reasoning = message.get("reasoning_content")
+        if reasoning is None:
+            reasoning = message.get("thinking")
+        if reasoning:
+            chunks.append(str(reasoning))
+        if text:
+            chunks.append(text)
+        tool_calls = message.get("tool_calls")
+        if tool_calls:
+            chunks.append(json.dumps(tool_calls, ensure_ascii=False, sort_keys=True))
+        if not chunks:
+            return None
+        return f"{message[role_key]}: {' '.join(chunks)}"
+    return None
+
+
 def _flatten_messages(msgs: object) -> str | None:
-    """Join a list of message dicts into a single ``"role: text"`` string."""
-    if not isinstance(msgs, list) or not msgs:
+    """Join a list of message dicts into a single ``"role: text"`` string.
+
+    Preserves assistant reasoning and tool calls; tool-call-only assistant turns
+    (empty content) still contribute their call. Accepts JSON-encoded message
+    lists so datasets whose columns store JSON strings flatten identically.
+    """
+    parsed = _parse_message_list(msgs)
+    if not parsed:
         return None
     parts: list[str] = []
-    for m in msgs:
-        if not isinstance(m, dict):
+    for message in parsed:
+        if not isinstance(message, dict):
             continue
-        for role_key, content_key in _MESSAGE_ROLE_CONTENT_KEYS:
-            if role_key in m and content_key in m:
-                text = _message_text(m[content_key])
-                if text:
-                    parts.append(f"{m[role_key]}: {text}")
-                break
+        part = _flatten_one_message(message)
+        if part is not None:
+            parts.append(part)
     return "\n".join(parts) if parts else None
 
 
@@ -119,6 +160,9 @@ def flatten_row_to_text(
     if preferred_field:
         val = row.get(preferred_field)
         if isinstance(val, str):
+            if preferred_field in _MESSAGE_LIST_FIELDS:
+                text = _flatten_messages(val)
+                return text if text is not None else val
             return val
         text = _flatten_messages(val)
         if text is not None:

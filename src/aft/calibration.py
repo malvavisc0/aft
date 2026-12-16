@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,11 +15,23 @@ from aft.cleaning import (
     resolve_dataset_split,
     supported_text_columns,
 )
+from aft.config import QuantizeConfig
+from aft.dataprep import normalize_message
 from aft.errors import AftError
 from aft.ui import console
 
 # Minimum character length for calibration text samples.
 MIN_CALIBRATION_TEXT_LEN = 100
+_STRUCTURED_ROLES = frozenset({"system", "user", "assistant", "tool"})
+
+
+@dataclass(frozen=True)
+class _CalibrationSample:
+    """One calibration row: flattened text plus optional structured messages."""
+
+    text: str
+    messages: list[dict[str, Any]] | None = None
+    tools: list[dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)
@@ -68,56 +81,164 @@ def is_calibration_alias(name: str) -> bool:
     return name in _HF_CALIBRATION_DATASETS
 
 
-def apply_chat_template(tokenizer: Any, text: str) -> str:
+def _require_chat_template(tokenizer: Any) -> None:
+    if not getattr(tokenizer, "chat_template", None):
+        raise AftError(
+            "use_chat_template=True but the tokenizer has no chat_template.\n"
+            "  Pass --chat-template <file> to use a local template, or"
+            " --no-chat-template to calibrate on raw text."
+        )
+
+
+def apply_chat_template(tokenizer: Any, text: str, config: QuantizeConfig) -> str:
     """Wrap raw calibration text in the model's own chat template.
 
     Instruction-tuned models see templated input at serving time; calibrating
     on bare web text shifts the activation statistics GPTQ measures.
 
-    If the template fails to apply, the exception propagates — the whole
-    point of ``use_chat_template=True`` is that the user *wants* the template
-    applied, and silently falling back to raw text would produce wrong
-    activation statistics with only a debug-level log.
+    Raises:
+        AftError: When the tokenizer has no chat template.  Silently falling
+            back to raw text would produce wrong activation statistics.
     """
-    template = getattr(tokenizer, "chat_template", None)
-    if not template:
-        return text
+    _require_chat_template(tokenizer)
     return tokenizer.apply_chat_template(
         [{"role": "user", "content": text}],
         tokenize=False,
         add_generation_prompt=True,
+        enable_thinking=config.enable_thinking,
+        reasoning_effort=config.reasoning_effort,
+        tool_call_format=config.tool_call_format,
     )
 
 
-def apply_chat_template_override(tokenizer: Any, chat_template: str | None) -> None:
-    """Replace the tokenizer's bundled chat template with a local file."""
+def apply_chat_template_override(
+    tokenizer: Any, chat_template: str | None, processor: Any | None = None
+) -> None:
+    """Replace the tokenizer's (and processor's) bundled chat template."""
     if chat_template is None:
         return
     path = Path(chat_template)
     if not path.is_file():
         raise AftError(f"Chat template file not found: {path}")
-    tokenizer.chat_template = path.read_text()
+    content = path.read_text()
+    tokenizer.chat_template = content
+    if processor is not None and processor is not tokenizer:
+        processor.chat_template = content
     console.print(f"[cyan]Chat template override: {path}[/cyan]")
 
 
-def _collect_texts(data: Any, n_samples: int, preferred_field: str | None) -> list[str]:
-    """Pull up to ``n_samples`` non-empty texts from a streaming dataset."""
-    texts: list[str] = []
-    for row in data:
-        raw = flatten_row_to_text(row, preferred_field)
-        if raw is None:
+def _parse_json_list(value: object) -> list[Any] | None:
+    if isinstance(value, list):
+        return value
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise AftError(f"Expected a JSON list; got {type(value).__name__}.")
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise AftError("Expected a JSON-encoded list.") from exc
+    if not isinstance(parsed, list):
+        raise AftError(f"Expected a JSON list; got {type(parsed).__name__}.")
+    return parsed
+
+
+def _normalized_messages(raw_msgs: list[Any]) -> list[dict[str, Any]] | None:
+    messages: list[dict[str, Any]] = []
+    for message in raw_msgs:
+        if not isinstance(message, dict) or message.get("role") not in (
+            _STRUCTURED_ROLES
+        ):
+            return None
+        messages.append(normalize_message(message))
+    if not messages:
+        return None
+    return messages
+
+
+def _parse_tools(row: Mapping[str, Any]) -> list[dict[str, Any]] | None:
+    if "tools" not in row or row["tools"] is None:
+        return None
+    parsed = _parse_json_list(row["tools"])
+    if parsed is None:
+        return None
+    tools: list[dict[str, Any]] = []
+    for tool in parsed:
+        if not isinstance(tool, dict):
+            raise AftError("Row tools must be a list of objects.")
+        tools.append(tool)
+    if not tools:
+        return None
+    return tools
+
+
+def _structured_messages(
+    row: Mapping[str, Any], preferred_field: str | None
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None] | None:
+    """Extract OpenAI-style messages/tools when the row has them."""
+    fields = ("messages", "conversations")
+    if preferred_field in fields:
+        fields = (
+            preferred_field,
+            *(field for field in fields if field != preferred_field),
+        )
+    for field in fields:
+        if field not in row:
             continue
-        text = raw.strip()
-        if len(text) > MIN_CALIBRATION_TEXT_LEN:
-            texts.append(text)
-        if len(texts) >= n_samples:
+        raw_msgs = _parse_json_list(row[field])
+        if raw_msgs is None:
+            continue
+        messages = _normalized_messages(raw_msgs)
+        if messages is None:
+            continue
+        return messages, _parse_tools(row)
+    return None
+
+
+def _sample_from_text(
+    row: Mapping[str, Any], raw: str, preferred_field: str | None
+) -> _CalibrationSample | None:
+    text = raw.strip()
+    if len(text) <= MIN_CALIBRATION_TEXT_LEN:
+        return None
+    structured = _structured_messages(row, preferred_field)
+    if structured is None:
+        return _CalibrationSample(text=text)
+    messages, tools = structured
+    return _CalibrationSample(text=text, messages=messages, tools=tools)
+
+
+def _sample_from_row(
+    row: Mapping[str, Any], preferred_field: str | None
+) -> _CalibrationSample | None:
+    raw = flatten_row_to_text(row, preferred_field)
+    if raw is None:
+        return None
+    return _sample_from_text(row, raw, preferred_field)
+
+
+def _collect_samples(
+    data: Any, n_samples: int, preferred_field: str | None
+) -> list[_CalibrationSample]:
+    """Pull up to ``n_samples`` non-empty samples from a streaming dataset."""
+    samples: list[_CalibrationSample] = []
+    for row in data:
+        sample = _sample_from_row(row, preferred_field)
+        if sample is None:
+            continue
+        samples.append(sample)
+        if len(samples) >= n_samples:
             break
-    return texts
+    return samples
 
 
 def _load_registry_calibration(
-    hf_datasets: Any, dataset_name: str, n_samples: int
-) -> list[str]:
+    hf_datasets: Any,
+    dataset_name: str,
+    n_samples: int,
+    *,
+    token: str | None = None,
+) -> list[_CalibrationSample]:
     """Load a named calibration preset from the registry."""
     spec = _HF_CALIBRATION_DATASETS[dataset_name]
     hf_repo = spec.repo
@@ -139,6 +260,8 @@ def _load_registry_calibration(
         load_kwargs["name"] = config_name
     if data_dir:
         load_kwargs["data_dir"] = data_dir
+    if token is not None:
+        load_kwargs["token"] = token
     try:
         data = hf_datasets.load_dataset(hf_repo, **load_kwargs)
     except (OSError, ValueError) as exc:
@@ -151,12 +274,14 @@ def _load_registry_calibration(
                 f"  Open: https://huggingface.co/datasets/{hf_repo}"
             ) from exc
         raise
-    return _collect_texts(data, n_samples, preferred_field)
+    return _collect_samples(data, n_samples, preferred_field)
 
 
-def _load_jsonl_calibration(path: Path) -> list[str]:
-    """Load calibration texts from a local JSONL file."""
-    texts: list[str] = []
+def _load_jsonl_calibration(path: Path, n_samples: int) -> list[_CalibrationSample]:
+    """Load calibration samples from a local JSONL file."""
+    if not path.is_file():
+        raise AftError(f"Calibration path is not a file: {path}")
+    samples: list[_CalibrationSample] = []
     for i, line in enumerate(path.read_text().splitlines(), 1):
         line = line.strip()
         if not line:
@@ -180,47 +305,69 @@ def _load_jsonl_calibration(path: Path) -> list[str]:
                 f"  Expected {supported_text_columns()}.\n"
                 f"  Found keys: {', '.join(list(row)[:10])}"
             )
-        texts.append(raw)
-    return texts
+        sample = _sample_from_text(row, raw, None)
+        if sample is None:
+            continue
+        samples.append(sample)
+        if len(samples) >= n_samples:
+            break
+    return samples
 
 
 def _load_hf_calibration(
-    hf_datasets: Any, dataset_name: str, n_samples: int
-) -> list[str]:
-    """Load calibration texts from an arbitrary HF dataset repo id."""
+    hf_datasets: Any,
+    dataset_name: str,
+    n_samples: int,
+    *,
+    token: str | None = None,
+) -> list[_CalibrationSample]:
+    """Load calibration samples from an arbitrary HF dataset repo id."""
     console.print(
         f"[cyan]'{dataset_name}' is not a known alias or local file"
         f" — trying it as a HuggingFace dataset"
         f" ({n_samples} samples)...[/cyan]"
     )
-    split = resolve_dataset_split(dataset_name, "train")
-    data = hf_datasets.load_dataset(dataset_name, split=split, streaming=True)
-    return _collect_texts(data, n_samples, None)
+    split = resolve_dataset_split(dataset_name, "train", token=token)
+    load_kwargs: dict[str, Any] = {"split": split, "streaming": True}
+    if token is not None:
+        load_kwargs["token"] = token
+    data = hf_datasets.load_dataset(dataset_name, **load_kwargs)
+    return _collect_samples(data, n_samples, None)
 
 
-def _resolve_calibration_texts(dataset_name: str, n_samples: int) -> list[str]:
-    """Resolve a calibration source name into raw text samples."""
+def _resolve_calibration_samples(
+    dataset_name: str, n_samples: int, *, token: str | None = None
+) -> list[_CalibrationSample]:
+    """Resolve a calibration source name into raw samples."""
     import datasets as hf_datasets
 
     if is_calibration_alias(dataset_name):
-        return _load_registry_calibration(hf_datasets, dataset_name, n_samples)
-
-    p = Path(dataset_name)
-    if p.exists():
-        return _load_jsonl_calibration(p)
-    return _load_hf_calibration(hf_datasets, dataset_name, n_samples)
-
-
-def _apply_chat_templates(tokenizer: Any, texts: list[str]) -> list[str]:
-    """Wrap each text in the model's chat template, when available."""
-    if not getattr(tokenizer, "chat_template", None):
-        logger.warning(
-            "use_chat_template requested but the tokenizer has"
-            " no chat_template; calibrating on raw text"
+        return _load_registry_calibration(
+            hf_datasets, dataset_name, n_samples, token=token
         )
-        return texts
-    console.print("[cyan]Applying the model's chat template.[/cyan]")
-    return [apply_chat_template(tokenizer, t) for t in texts]
+
+    p = Path(dataset_name).expanduser()
+    if p.exists():
+        return _load_jsonl_calibration(p, n_samples)
+    return _load_hf_calibration(hf_datasets, dataset_name, n_samples, token=token)
+
+
+def _render_sample(
+    tokenizer: Any, sample: _CalibrationSample, config: QuantizeConfig
+) -> str:
+    """Render one sample through the template, preserving structure if present."""
+    if sample.messages is None:
+        return apply_chat_template(tokenizer, sample.text, config)
+    _require_chat_template(tokenizer)
+    return tokenizer.apply_chat_template(
+        sample.messages,
+        tools=sample.tools,
+        tokenize=False,
+        add_generation_prompt=False,
+        enable_thinking=config.enable_thinking,
+        reasoning_effort=config.reasoning_effort,
+        tool_call_format=config.tool_call_format,
+    )
 
 
 def _tokenize_calibration(
@@ -254,31 +401,34 @@ def _tokenize_calibration(
 
 
 def get_calibration_data(
-    tokenizer: Any,
-    dataset_name: str,
-    n_samples: int,
-    seq_len: int,
-    *,
-    use_chat_template: bool = False,
+    tokenizer: Any, config: QuantizeConfig, *, token: str | None = None
 ) -> list[dict[str, Any]]:
-    """Build tokenized calibration samples for GPTQ / FP8 quantization."""
-    texts = _resolve_calibration_texts(dataset_name, n_samples)
+    """Build tokenized calibration samples for GPTQ / FP8 / W8A8 quantization."""
+    samples = _resolve_calibration_samples(
+        config.calibration_dataset,
+        config.n_calibration_samples,
+        token=token,
+    )
 
-    if not texts:
+    if not samples:
         raise AftError(
-            f"Calibration source '{dataset_name}' produced no usable"
-            f" samples.\n"
+            f"Calibration source '{config.calibration_dataset}' produced no"
+            f" usable samples.\n"
             f"  Every row was empty or shorter than"
             f" {MIN_CALIBRATION_TEXT_LEN} characters."
         )
-    if len(texts) < n_samples:
+    if len(samples) < config.n_calibration_samples:
         logger.warning(
             "Only {} of the requested {} calibration samples were available",
-            len(texts),
-            n_samples,
+            len(samples),
+            config.n_calibration_samples,
         )
 
-    if use_chat_template:
-        texts = _apply_chat_templates(tokenizer, texts)
+    if config.use_chat_template:
+        _require_chat_template(tokenizer)
+        console.print("[cyan]Applying the model's chat template.[/cyan]")
+        texts = [_render_sample(tokenizer, sample, config) for sample in samples]
+    else:
+        texts = [sample.text for sample in samples]
 
-    return _tokenize_calibration(tokenizer, texts, seq_len)
+    return _tokenize_calibration(tokenizer, texts, config.calibration_seq_len)

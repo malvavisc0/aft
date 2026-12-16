@@ -24,7 +24,7 @@ class _FakeTokenizer:
 
     chat_template = TEMPLATE
 
-    def __call__(self, text):
+    def __call__(self, text: str, **_kwargs: Any) -> dict[str, list[int]]:
         return {"input_ids": [ord(c) for c in text]}
 
     def apply_chat_template(
@@ -105,6 +105,18 @@ class TestNormalizeMessage:
                 }
             )
 
+    def test_empty_arguments_string_becomes_empty_dict(self) -> None:
+        msg = normalize_message(
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "function": {"name": "now", "arguments": ""}}
+                ],
+            }
+        )
+        assert msg["tool_calls"][0]["function"]["arguments"] == {}
+
     def test_maps_thinking_field_to_reasoning_content(self) -> None:
         msg = normalize_message(
             {"role": "assistant", "thinking": "think!", "content": "answer"}
@@ -184,6 +196,40 @@ class TestTokenizeWithTemplate:
         assert len(ids) == small
         assert len(attn) == small
         assert attn.sum().item() == small
+
+    def test_not_padded_when_shorter_than_max_seq_len(self) -> None:
+        full_len = len(TOK(_render_text(MESSAGES))["input_ids"])
+        ids, labels, attn = tokenize_with_template(
+            TOK,
+            MESSAGES,
+            max_seq_len=full_len + 100,
+            mask_strategy="full",
+            chat_template=TEMPLATE,
+        )
+        assert len(ids) == full_len
+        assert len(labels) == full_len
+        assert len(attn) == full_len
+
+    def test_cumulative_truncated_final_span_is_not_dropped(self) -> None:
+        ids, labels, _ = tokenize_with_template(
+            TOK,
+            MESSAGES,
+            max_seq_len=4096,
+            mask_strategy="cumulative",
+            chat_template=TEMPLATE,
+        )
+        labeled_positions = [
+            i for i, label in enumerate(labels.tolist()) if label != IGNORE_INDEX
+        ]
+        cut = labeled_positions[0] + max(1, len(labeled_positions) // 2)
+        _, truncated_labels, _ = tokenize_with_template(
+            TOK,
+            MESSAGES,
+            max_seq_len=cut,
+            mask_strategy="cumulative",
+            chat_template=TEMPLATE,
+        )
+        assert (truncated_labels != IGNORE_INDEX).any()
 
     def test_rejects_unknown_mask_strategy(self) -> None:
         with pytest.raises(AftError, match="mask_strategy"):
@@ -275,3 +321,47 @@ class TestTokenizeDataset:
         )
         text = "".join(chr(i) for i in out[0]["input_ids"] if i != 0)
         assert "# Tools" not in text
+
+    def test_drops_rows_without_any_labeled_tokens(self) -> None:
+        import json
+
+        from datasets import Dataset
+
+        from aft.dataprep import tokenize_dataset
+
+        no_assistant = [{"role": "user", "content": "only a question"}]
+        ds = Dataset.from_dict(
+            {
+                "messages": [
+                    json.dumps(no_assistant),
+                    json.dumps(MESSAGES),
+                ],
+                "tools": [json.dumps([]), json.dumps([])],
+            }
+        )
+        out = tokenize_dataset(
+            ds, TOK, max_seq_len=4096, mask_strategy="full", chat_template=TEMPLATE
+        )
+        assert len(out) == 1
+
+    def test_raises_when_all_rows_lack_labels(self) -> None:
+        import json
+
+        from datasets import Dataset
+
+        from aft.dataprep import tokenize_dataset
+
+        ds = Dataset.from_dict(
+            {
+                "messages": [json.dumps([{"role": "user", "content": "question"}])],
+                "tools": [json.dumps([])],
+            }
+        )
+        with pytest.raises(AftError, match="All message rows were dropped"):
+            tokenize_dataset(
+                ds,
+                TOK,
+                max_seq_len=4096,
+                mask_strategy="full",
+                chat_template=TEMPLATE,
+            )

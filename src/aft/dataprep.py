@@ -17,6 +17,7 @@ import json
 from typing import Any
 
 import torch
+from loguru import logger
 
 from aft.errors import AftError
 
@@ -51,11 +52,14 @@ def _coerce_arguments(arguments: object) -> dict[str, Any]:
 
     The template iterates ``arguments.items()`` to render ``<parameter=>``
     tags (XML format), so a bare JSON string would render a headerless body.
-    Accept dicts and parseable JSON strings; hard-fail on anything else.
+    Accept dicts, empty strings (no-arg calls), and parseable JSON strings;
+    hard-fail on anything else.
     """
     if isinstance(arguments, dict):
         return arguments
-    if isinstance(arguments, str) and arguments.strip():
+    if isinstance(arguments, str):
+        if not arguments.strip():
+            return {}
         try:
             parsed = json.loads(arguments)
         except json.JSONDecodeError as exc:
@@ -198,7 +202,7 @@ def _assistant_spans(
     """
     if not messages:
         return [], []
-    rendered = ""
+    ids: list[int] = []
     boundaries: list[int] = [0]
     for i in range(1, len(messages) + 1):
         rendered = tokenizer.apply_chat_template(
@@ -211,9 +215,12 @@ def _assistant_spans(
             add_generation_prompt=False,
             tokenize=False,
         )
-        ids = tokenizer(rendered)["input_ids"]
+        # Chat templates already emit every special token they need; letting
+        # the tokenizer add BOS/EOS again would duplicate them for models
+        # whose tokenizer defaults to add_special_tokens=True.
+        ids = list(tokenizer(rendered, add_special_tokens=False)["input_ids"])
         boundaries.append(len(ids))
-    full_ids = list(tokenizer(rendered)["input_ids"])
+    full_ids = ids
     spans: list[tuple[int, int]] = []
     assistant_idx = [i for i, m in enumerate(messages) if m["role"] == "assistant"]
     for idx in assistant_idx:
@@ -233,13 +240,18 @@ def tokenize_with_template(
     reasoning_effort: str = "xhigh",
     tool_call_format: str = "xml",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Tokenize one conversation into ``(input_ids, labels, attention_mask)``.
+    """Tokenize one conversation into unpadded ``(input_ids, labels, attention_mask)``.
 
     ``mask_strategy``:
     - ``"full"``: every assistant span (reasoning + content + tool_calls) is a
       label; system/user/tool context is masked.
     - ``"cumulative"``: only the final assistant span is a label.
+
+    Rows are truncated to at most ``max_seq_len`` tokens but not right-padded;
+    trl's collator pads each batch dynamically.
     """
+    if max_seq_len <= 0:
+        raise AftError(f"max_seq_len must be positive; got {max_seq_len}.")
     if mask_strategy not in ("full", "cumulative"):
         raise AftError(f"Unknown mask_strategy: {mask_strategy!r}")
     normalized = [normalize_message(m) for m in messages]
@@ -255,21 +267,18 @@ def tokenize_with_template(
     seq = min(max_seq_len, len(full_ids))
     full_ids = full_ids[:seq]
     labels = torch.full((seq,), IGNORE_INDEX, dtype=torch.long)
-    for start, end in spans:
+    last_span_idx = len(spans) - 1
+    for idx, (start, end) in enumerate(spans):
+        if mask_strategy == "cumulative" and idx != last_span_idx:
+            continue
         start = max(0, start)
         end = min(seq, end)
         if end <= start:
             continue
-        if mask_strategy == "cumulative" and (start, end) != spans[-1]:
-            continue
         labels[start:end] = torch.tensor(full_ids[start:end], dtype=torch.long)
-    input_ids = torch.full((max_seq_len,), 0, dtype=torch.long)
-    input_ids[:seq] = torch.tensor(full_ids, dtype=torch.long)
-    attention_mask = torch.zeros((max_seq_len,), dtype=torch.long)
-    attention_mask[:seq] = 1
-    labels_pad = torch.full((max_seq_len,), IGNORE_INDEX, dtype=torch.long)
-    labels_pad[:seq] = labels
-    return input_ids, labels_pad, attention_mask
+    input_ids = torch.tensor(full_ids, dtype=torch.long)
+    attention_mask = torch.ones((seq,), dtype=torch.long)
+    return input_ids, labels, attention_mask
 
 
 def tokenize_dataset(
@@ -288,14 +297,17 @@ def tokenize_dataset(
     Expects ``messages`` and ``tools`` columns of JSON strings (as produced
     by :func:`stack_messages`); each row's ``tools`` list is passed to the
     template via the ``tools=`` kwarg. Returns a HF ``Dataset`` with
-    ``input_ids``/``labels``/``attention_mask`` columns, ready for a trl
-    ``SFTTrainer`` (no ``dataset_text_field``).
+    ``input_ids``/``labels`` columns of variable length, ready for a trl
+    ``SFTTrainer`` (no ``dataset_text_field``). Rows whose assistant spans are
+    entirely truncated away are dropped: an all-masked row has zero loss and
+    would produce NaN gradients.
     """
     from datasets import Dataset
 
-    rows = {"input_ids": [], "labels": [], "attention_mask": []}
+    rows: dict[str, list[list[int]]] = {"input_ids": [], "labels": []}
+    dropped = 0
     for raw_msgs, raw_tools in zip(dataset["messages"], dataset["tools"], strict=True):
-        inp, lab, attn = tokenize_with_template(
+        inp, lab, _attn = tokenize_with_template(
             tokenizer,
             json.loads(raw_msgs),
             tools=json.loads(raw_tools),
@@ -306,7 +318,20 @@ def tokenize_dataset(
             reasoning_effort=reasoning_effort,
             tool_call_format=tool_call_format,
         )
-        rows["input_ids"].append(inp)
-        rows["labels"].append(lab)
-        rows["attention_mask"].append(attn)
+        if not (lab != IGNORE_INDEX).any():
+            dropped += 1
+            continue
+        rows["input_ids"].append(inp.tolist())
+        rows["labels"].append(lab.tolist())
+    if dropped:
+        logger.warning(
+            "Dropped {} message row(s) with no assistant tokens after"
+            " truncation/masking",
+            dropped,
+        )
+    if len(dataset) > 0 and not rows["input_ids"]:
+        raise AftError(
+            "All message rows were dropped because no assistant tokens"
+            " survived masking/truncation."
+        )
     return Dataset.from_dict(rows)

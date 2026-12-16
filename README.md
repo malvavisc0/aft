@@ -14,7 +14,7 @@ publishes the result to HuggingFace Hub — all from a single CLI.
 - **Dataset cleaning** — whitespace normalization, special-character filtering, token-length bounds, language detection, and deduplication
 - **Conversational datasets** — auto-flattens chat-format rows (`messages`/`conversations`) from any schema (OpenAI `role`/`content`, ShareGPT `from`/`value`, OpenAI multi-part content blocks)
 - **Quantization** — W8A8 INT8 with SmoothQuant (default; llm-compressor in an isolated env), GPTQ Int4 (GPTQModel), and FP8, producing vLLM-ready checkpoints. Note: W8A8 INT8 serves on Ampere/Ada GPUs and AMD Instinct (see the hardware note under Serving)
-- **Domain-matched calibration** — code, agentic, and general-web calibration presets; arbitrary HF datasets accepted; activation order on by default for higher fidelity
+- **Domain-matched calibration** — code, agentic, and general-web calibration presets; arbitrary HF datasets accepted; GPTQModel's act_group_aware scale protection stays enabled by default (optional `--desc-act`)
 - **Clean artifacts** — strips gptqmodel's leaked local temp paths and spurious top-level `rope_parameters` from saved configs
 - **Hub integration** — push quantized models directly to HuggingFace Hub
 - **Modular pipeline** — run the full stack or individual phases (train, merge, quantize, push)
@@ -158,11 +158,15 @@ aft run \
 | `--lora-rank` | `32` | LoRA rank |
 | `--lora-alpha` | `2 × lora-rank` | LoRA alpha |
 | `--lora-dropout` | `0.05` | LoRA dropout rate |
+| `--enable-thinking` / `--no-enable-thinking` | `--enable-thinking` | Template `enable_thinking` kwarg for training and calibration |
+| `--reasoning-effort` | `xhigh` | Template `reasoning_effort` kwarg for training and calibration |
+| `--tool-call-format` | `xml` | Template `tool_call_format` kwarg for training and calibration |
 | `--max-seq-len` | `2048` | Maximum sequence length |
 | `--epochs` | `1` | Training epochs |
 | `--batch-size` | `2` | Per-device batch size |
 | `--grad-accum` | `8` | Gradient accumulation steps |
 | `--learning-rate` | `2e-4` | Learning rate |
+| `--max-memory` | auto | Per-device memory caps for `device_map="auto"`, e.g. `"0=20GiB,cpu=60GiB"` |
 | `--max-samples` | all | Limit number of training samples |
 | `--trust-remote-code` | off | Allow loading models with custom code |
 
@@ -183,14 +187,14 @@ aft run \
 |------|---------|-------------|
 | `--quant-type` | `int8` | Quantization type: `int4` (GPTQ W4A16), `int8`/`w8a8` (W8A8 INT8 SmoothQuant), `gptq-int8` (legacy weight-only), or `fp8` |
 | `--gptq-group-size` | `128` | GPTQ group size (GPTQ formats only) |
-| `--desc-act` / `--no-desc-act` | `--desc-act` | GPTQ activation order — slower, higher fidelity |
+| `--desc-act` / `--no-desc-act` | `--no-desc-act` | GPTQ activation order. Enabling it disables GPTQModel's act_group_aware per-group scale protection — benchmark before using |
 | `--smoothing-strength` | `0.8` | SmoothQuant alpha (0–1) for W8A8 INT8 |
 | `--ignore-layers` | `lm_head` | Comma-separated names/regex excluded from W8A8 quantization |
 | `--calibration` | `fineweb-edu` | Calibration source: alias (`fineweb-edu`, `starcoder`, `nemotron-agentic`), HF repo id, or JSONL path |
 | `--calibration-samples` | `512` | Number of calibration samples |
 | `--calibration-seq-len` | `2048` | Calibration sequence length |
 | `--no-chat-template` | off | Calibrate on raw text instead of the model's chat template |
-| `--chat-template` | tokenizer's | Path to a local `.jinja` chat template — overrides the tokenizer's bundled one for both training (`--format messages`) and calibration rendering. Use the same file you will pass to vLLM at serve time, so train/calibrate/serve all match |
+| `--chat-template` | tokenizer's | Path to a local `.jinja` chat template — overrides the tokenizer's bundled one for training (`--format messages`), calibration rendering, and the saved merged/quantized artifacts, so train/calibrate/serve all match |
 | `--target-modules` | auto-detected | Comma-separated LoRA target modules. Discovered from the model when omitted |
 | `--revision` | latest | Pin the base model to a specific git revision |
 
@@ -249,14 +253,17 @@ aft quantize \
 |------|---------|-------------|
 | `--quant-type` | `int8` | Quantization type: `int4` (GPTQ W4A16), `int8`/`w8a8` (W8A8 INT8 SmoothQuant), `gptq-int8` (legacy weight-only), or `fp8` |
 | `--group-size` | `128` | GPTQ group size (GPTQ formats only). 128, 64, 32, or -1 |
-| `--desc-act` / `--no-desc-act` | `--desc-act` | GPTQ activation order — slower, higher fidelity |
+| `--desc-act` / `--no-desc-act` | `--no-desc-act` | GPTQ activation order. Enabling it disables GPTQModel's act_group_aware per-group scale protection — benchmark before using |
 | `--smoothing-strength` | `0.8` | SmoothQuant alpha (0–1) for W8A8 INT8 |
 | `--ignore-layers` | `lm_head` | Comma-separated names/regex excluded from W8A8 quantization |
 | `--calibration` | `fineweb-edu` | Calibration source: alias (`fineweb-edu`, `starcoder`, `nemotron-agentic`), HF repo id, or JSONL path |
 | `--n-calibration-samples` | `512` | Number of calibration samples |
 | `--calibration-seq-len` | `2048` | Calibration sequence length |
 | `--no-chat-template` | off | Calibrate on raw text instead of the model's chat template |
-| `--chat-template` | tokenizer's | Path to a local `.jinja` chat template — overrides the tokenizer's bundled one when rendering calibration texts. Use the same file you will serve with |
+| `--enable-thinking` / `--no-enable-thinking` | `--enable-thinking` | Template `enable_thinking` kwarg used for calibration rendering |
+| `--reasoning-effort` | `xhigh` | Template `reasoning_effort` kwarg used for calibration rendering |
+| `--tool-call-format` | `xml` | Template `tool_call_format` kwarg used for calibration rendering |
+| `--chat-template` | tokenizer's | Path to a local `.jinja` chat template — overrides the tokenizer's bundled one when rendering calibration texts. The override is also written to the output artifact. Use the same file you will serve with |
 | `--allow-partial-coverage` | off | Permit layers to be left unquantized instead of failing |
 | `--revision` | latest | Pin the model to a specific git revision |
 | `--trust-remote-code` | off | Allow loading models with custom code |
@@ -458,10 +465,13 @@ aft run \
     --resume
 ```
 
-The resume logic checks for:
-- `adapter/adapter_config.json` → skips training
+The resume logic verifies the persisted run configuration (`aft_run.json`) and
+quantization provenance (`aft_provenance.json`) against the requested model,
+datasets, training/quantization/calibration settings, chat-template hash, and
+source revision before skipping anything:
+- complete adapter (`adapter_config.json` + weights) → skips training
 - `merged/*.safetensors` → skips merge
-- `w8a8-int8/*.safetensors` → skips quantization
+- `<quantized>/*.safetensors` with matching provenance → skips quantization
 
 ## Example: `aft recommend` Output
 
@@ -508,7 +518,7 @@ $ aft recommend --model Qwen/Qwen2.5-7B
       --model Qwen/Qwen2.5-7B \
       --dataset <DATASET> \
       --run-name <RUN_NAME> \
-      --output ./models/<RUN_NAME> \
+      --output ./models \
       --lora-rank 16 \
       --max-seq-len 2048 \
       --epochs 2 \
@@ -528,7 +538,7 @@ Full 16-bit fine-tuning of a 7B model requires ~14 GB of VRAM just for the model
 GPTQ (via GPTQModel) remains the Int4 path because:
 - **vLLM integration** — vLLM has first-class support for GPTQ via the `gptq_marlin` kernel, giving near-native inference speed.
 - **Calibration flexibility** — GPTQ supports arbitrary calibration datasets (default: `fineweb-edu`), and `aft` ships domain-matched presets (code, agentic) so you can tune quantization quality for your model's serving traffic.
-- **Activation order by default** — `--desc-act` is on by default, reordering weight columns by activation magnitude before quantizing for measurably lower loss on instruct/reasoning fine-tunes. The cost is one-time slower quantization; the artifact is permanent.
+- **Library-safe GPTQ scaling by default** — GPTQModel's `act_group_aware` per-group scale protection stays enabled (helpful for attention-sink rows on Llama-3-family models). `--desc-act` is still available, but enabling it disables `act_group_aware` in GPTQModel 7.15, so benchmark quality before choosing it.
 - **Active development** — GPTQModel (used by this tool) is actively maintained with broad model architecture support.
 
 W8A8 INT8 needs *activation* quantization, which GPTQModel does not implement. `aft` uses llm-compressor's reference SmoothQuant + GPTQ W8A8 recipe and emits a compressed-tensors artifact. Because llm-compressor pins torch/transformers below the training stack, it runs in the isolated `backends/w8a8` uv project; the training environment keeps torch 2.15 / transformers 5.27.
@@ -563,7 +573,7 @@ The `0.55` factor accounts for the NF4 quantization (4 bits/param) plus safetens
 - **No eval/validation during training** — Training runs without a validation set. Metrics are training loss only.
 - **No early stopping** — The pipeline trains for the specified number of epochs without monitoring validation loss.
 - **Gated datasets need manual setup** — presets like `starcoder` require accepting access terms on the dataset's HF page and setting `HF_TOKEN`. Non-gated presets (`fineweb-edu`, `nemotron-agentic`) work out of the box.
-- **fla and gptqmodel conflict in one process** — on hybrid-arch models (e.g. `qwen3_5` GatedDeltaNet), pre-importing `fla.ops` gives fused Triton kernels for training, but gptqmodel's Triton autotuner patch then crashes quantization. Train (fla imported) and quantize (no fla) as separate processes.
+- **fla and gptqmodel conflict in one process** — on hybrid-arch models (e.g. `qwen3_5` GatedDeltaNet), pre-importing `fla.ops` gives fused Triton kernels for training, but gptqmodel's Triton autotuner patch then crashes quantization. Train and merge in the fla-imported process (`aft run --skip-quantize`), then run `aft quantize` in a separate process without `fla` (scripts/train_qwen35_smoke.sh does this automatically).
 - **Hybrid-arch LoRA discovery under-covers** — on `qwen3_5`-style models the default discovery misses the GatedDeltaNet `in_proj_qkv`/`in_proj_z` projections; pass `--target-modules` explicitly (see `experiments/qwopus3.5-9b-v3.5/README.md`).
 
 ## Development
@@ -579,8 +589,11 @@ uv run pytest
 uv run pytest --cov=aft --cov-report=term-missing
 
 # Lint
-uv run ruff check src/ tests/
-uv run ruff format --check src/ tests/
+uv run ruff check src/ tests/ scripts/ backends/w8a8/worker.py
+uv run ruff format --check src/ tests/ scripts/ backends/w8a8/worker.py
+uv run basedpyright
+uvx vulture src/aft
+uvx radon cc src/aft -nc
 ```
 
 ## License
